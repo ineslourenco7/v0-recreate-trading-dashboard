@@ -149,6 +149,8 @@ export function calcRisk(i: RiskInput): RiskResult {
   return { riskAmount, stopDistance, lot, rewardRisk, blocked: blockReasons.length > 0, blockReasons }
 }
 
+export type CloseReason = "SL" | "TP" | "invalidation" | "time-stop" | "manual"
+
 export interface PaperTrade {
   id: string
   symbol: SymbolId
@@ -161,6 +163,16 @@ export interface PaperTrade {
   closedAt: string | null
   exit: number | null
   pnl: number | null
+  /** Campos do auto-paper/journal (opcionais: trades antigos não os têm). */
+  timeframe?: string
+  auto?: boolean
+  /** Risco inicial em € (|entrada−SL| × contrato × lote) — base do múltiplo R. */
+  riskAmount?: number
+  rMultiple?: number | null
+  closeReason?: CloseReason | null
+  /** Score do veredito à entrada e texto de invalidação do plano. */
+  score?: number
+  invalidation?: string
 }
 
 export function paperPnl(t: Pick<PaperTrade, "symbol" | "direction" | "lot" | "entry">, exit: number): number {

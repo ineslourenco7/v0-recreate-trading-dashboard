@@ -67,6 +67,42 @@ export async function fetchSignalInput(symbol: SymbolId): Promise<SignalInput> {
   }
 }
 
+export interface PriceSnapshot {
+  symbol: SymbolId
+  price: number | null
+  mock: boolean
+  source: string
+  updatedAt: string
+}
+
+/**
+ * Preço leve para o auto-paper acompanhar SL/TP (poll ~15s).
+ * Mesma fonte do preço do relatório: BTC Binance, ouro spot Gold-API.
+ * Se a fonte primária falhar devolve mock — nunca substitui por proxy
+ * com nível diferente, para não fechar posições a preço inventado.
+ */
+export async function fetchPrice(symbol: SymbolId): Promise<PriceSnapshot> {
+  const updatedAt = new Date().toISOString()
+  try {
+    if (symbol === "XAUUSD") {
+      const gold = (await getJson("https://api.gold-api.com/price/XAU")) as { price: number }
+      const price = Number(gold.price)
+      if (!Number.isFinite(price) || price <= 0) throw new Error("preço ouro inválido")
+      return { symbol, price, mock: false, source: "Gold-API spot XAU", updatedAt }
+    }
+    const t = (await getJson(`${BINANCE}/ticker/price?symbol=BTCUSDT`)) as { price: string }
+    const price = Number(t.price)
+    if (!Number.isFinite(price) || price <= 0) throw new Error("preço BTC inválido")
+    return { symbol, price, mock: false, source: "Binance public BTCUSDT", updatedAt }
+  } catch (e) {
+    return {
+      symbol, price: null, mock: true,
+      source: `indisponível (${e instanceof Error ? e.message : "erro"}) — mock, não operar/fechar`,
+      updatedAt,
+    }
+  }
+}
+
 export async function fetchBacktestCandles(symbol: SymbolId, tf: Timeframe): Promise<Candle[]> {
   return klines(PAIR[symbol], tf, 1000)
 }

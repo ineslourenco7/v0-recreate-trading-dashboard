@@ -1,20 +1,27 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  calcRisk, consecutiveLosses, dayPnl, paperPnl,
+  CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl, paperPnl,
   type Direction, type PaperTrade, type SymbolId,
 } from "@/lib/cockpit"
+import {
+  closeReasonLabel, closeTrade, dailyLimitHit, lossPause, openAuto, rMultiple,
+  runAutoCloses, runAutoCycle, timeStopMinutes, type AutoEvent, type AutoReport,
+} from "@/lib/autopaper"
+import { ResultsPanel } from "./results-panel"
 import type { BacktestResult, SignalReport, Timeframe } from "@/lib/signals"
 import type { Candle } from "@/lib/indicators"
 import { CandleChartPro, type ChartToggles } from "./candle-chart-pro"
 
 type Report = SignalReport & { candlesByTf: Partial<Record<Timeframe, Candle[]>> }
-type Section = "Cockpit" | "Gráficos" | "Sinais" | "Risco" | "Paper" | "Journal"
-const SECTIONS: Section[] = ["Cockpit", "Gráficos", "Sinais", "Risco", "Paper", "Journal"]
+type Section = "Cockpit" | "Gráficos" | "Sinais" | "Risco" | "Paper" | "Resultados" | "Journal"
+const SECTIONS: Section[] = ["Cockpit", "Gráficos", "Sinais", "Risco", "Paper", "Resultados", "Journal"]
 const STORE = "tradingroom-paper-v1"
 const NOTES = "tradingroom-journal-notes-v1"
 const TF_STORE = "tradingroom-primary-tf-v1"
+/** Toggle auto-paper + saldo/risco/limite + registo de eventos (neste browser). */
+const AUTO_STORE = "tradingroom-autopaper-v1"
 const ALL_TF: Timeframe[] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
 const CHECKS = ["Plano definido (entrada/SL/TP)", "Sem notícia de alto impacto na janela", "Risco dentro do limite", "Estado emocional calmo"]
 
@@ -154,6 +161,21 @@ export function CockpitPro() {
   const [bt, setBt] = useState<(BacktestResult & { symbol: string; tf: string; source: string; from: number; to: number }) | null>(null)
   const [btBusy, setBtBusy] = useState(false)
   const [btError, setBtError] = useState<string | null>(null)
+  const [autoEnabled, setAutoEnabled] = useState(false)
+  const [autoEvents, setAutoEvents] = useState<AutoEvent[]>([])
+  const [autoBlock, setAutoBlock] = useState<string[]>([])
+  const [prices, setPrices] = useState<Partial<Record<SymbolId, number>>>({})
+  const [hydrated, setHydrated] = useState(false)
+  const tradesRef = useRef<PaperTrade[]>([])
+  const hydratedRef = useRef(false)
+  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 10000, riskPct: 1, dailyLimitPct: 3 })
+  useEffect(() => { tradesRef.current = trades }, [trades])
+  useEffect(() => {
+    autoRef.current = {
+      enabled: autoEnabled, checklistOk: checks.every(Boolean),
+      balance: num(balance), riskPct: num(riskPct, 1), dailyLimitPct: num(dailyLimit, 3),
+    }
+  }, [autoEnabled, checks, balance, riskPct, dailyLimit])
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -161,38 +183,119 @@ export function CockpitPro() {
       try { setNotes(JSON.parse(localStorage.getItem(NOTES) ?? "{}")) } catch { setNotes({}) }
       const savedTf = localStorage.getItem(TF_STORE) as Timeframe | null
       if (savedTf && ALL_TF.includes(savedTf)) setPrimaryTf(savedTf)
+      try {
+        const saved = JSON.parse(localStorage.getItem(AUTO_STORE) ?? "null")
+        if (saved) {
+          setAutoEnabled(Boolean(saved.enabled))
+          if (saved.balance) setBalance(String(saved.balance))
+          if (saved.riskPct) setRiskPct(String(saved.riskPct))
+          if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
+          if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
+        }
+      } catch { /* estado auto ilegível: começa desligado */ }
+      hydratedRef.current = true
+      setHydrated(true)
     }, 0)
     return () => clearTimeout(id)
   }, [])
-  useEffect(() => { if (trades.length) localStorage.setItem(STORE, JSON.stringify(trades)) }, [trades])
-  useEffect(() => { localStorage.setItem(NOTES, JSON.stringify(notes)) }, [notes])
+  useEffect(() => { if (hydrated) localStorage.setItem(STORE, JSON.stringify(trades)) }, [trades, hydrated])
+  useEffect(() => { if (hydrated) localStorage.setItem(NOTES, JSON.stringify(notes)) }, [notes, hydrated])
   useEffect(() => { localStorage.setItem(TF_STORE, primaryTf) }, [primaryTf])
+  useEffect(() => {
+    if (!hydrated) return
+    localStorage.setItem(AUTO_STORE, JSON.stringify({
+      enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
+    }))
+  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, hydrated])
+
+  const applyAuto = useCallback((result: { trades: PaperTrade[]; events: AutoEvent[]; blockReasons?: string[] }) => {
+    tradesRef.current = result.trades
+    setTrades(result.trades)
+    if (result.events.length) setAutoEvents((ev) => [...result.events].reverse().concat(ev).slice(0, 30))
+    if (result.blockReasons) setAutoBlock(result.blockReasons)
+  }, [])
 
   const refresh = useCallback(async () => {
     try {
       const res = await fetch(`/api/copilot/analyze?symbol=${symbol}&tf=${primaryTf}`, { cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      setReport(await res.json()); setError(null)
+      const main: Report = await res.json()
+      setReport(main); setError(null)
+      let reports: AutoReport[] = [main]
+      // Auto ligado (ou posições auto abertas p/ invalidação): scan simultâneo
+      // 1m/5m/15m × XAU/BTC, independente do TF principal do gráfico.
+      if (autoRef.current.enabled || openAuto(tradesRef.current).length > 0) {
+        try {
+          const r2 = await fetch("/api/copilot/scan", { cache: "no-store" })
+          if (r2.ok) {
+            const data = await r2.json() as { reports: AutoReport[] }
+            if (data.reports?.length) reports = data.reports
+          }
+        } catch { /* scan falhou: ciclo só com o relatório principal */ }
+      }
+      setPrices((p) => {
+        const next = { ...p }
+        for (const r of reports) if (!r.mock && r.price != null) next[r.symbol] = r.price
+        return next
+      })
+      if (!hydratedRef.current) return
+      const a = autoRef.current
+      applyAuto(runAutoCycle({
+        enabled: a.enabled, reports, checklistOk: a.checklistOk,
+        settings: { balance: a.balance, riskPct: a.riskPct, dailyLimitPct: a.dailyLimitPct },
+        trades: tradesRef.current, now: new Date(), newId: () => crypto.randomUUID(),
+      }))
     } catch (e) { setError(e instanceof Error ? e.message : "erro de rede") }
-  }, [symbol, primaryTf])
+  }, [symbol, primaryTf, applyAuto])
   useEffect(() => {
     const first = setTimeout(refresh, 0)
     const id = setInterval(refresh, 30_000)
     return () => { clearTimeout(first); clearInterval(id) }
   }, [refresh])
+  // Ao acabar de carregar o estado guardado, correr já um ciclo auto.
+  const refreshRef = useRef(refresh)
+  useEffect(() => { refreshRef.current = refresh }, [refresh])
+  useEffect(() => { if (hydrated) void refreshRef.current() }, [hydrated])
+  // Poll leve de preço (15s) para SL/TP/time-stop de posições abertas,
+  // incluindo o símbolo não selecionado. Mock nunca fecha.
+  useEffect(() => {
+    const id = setInterval(async () => {
+      if (!hydratedRef.current || !tradesRef.current.some((t) => !t.closedAt)) return
+      try {
+        const res = await fetch("/api/price", { cache: "no-store" })
+        if (!res.ok) return
+        const data = await res.json() as { prices: { symbol: SymbolId; price: number | null; mock: boolean }[] }
+        setPrices((p) => {
+          const next = { ...p }
+          for (const t of data.prices) if (!t.mock && t.price != null) next[t.symbol] = t.price
+          return next
+        })
+        if (openAuto(tradesRef.current).length)
+          applyAuto(runAutoCloses(tradesRef.current, data.prices, new Date()))
+      } catch { /* sem preço: posições ficam abertas, nada é inventado */ }
+    }, 15_000)
+    return () => clearInterval(id)
+  }, [applyAuto])
 
   const price = report?.price ?? null
   const risk = useMemo(() => price == null ? null : calcRisk({
     symbol, balance: num(balance), riskPct: num(riskPct, 1), entry: price,
     stopLoss: num(sl, price), takeProfit: tp ? num(tp) : undefined,
-    dailyLimitPct: num(dailyLimit, 3), dayPnl: dayPnl(trades), consecutiveLosses: consecutiveLosses(trades),
+    dailyLimitPct: num(dailyLimit, 3), dayPnl: dayPnl(trades),
+    // Pausa de 2 losses vale no dia; no dia seguinte retoma (igual ao auto).
+    consecutiveLosses: lossPause(trades, new Date()) ? consecutiveLosses(trades) : 0,
   }), [symbol, balance, riskPct, dailyLimit, sl, tp, price, trades])
 
   const open = trades.filter((t) => !t.closedAt)
   const closed = trades.filter((t) => t.closedAt)
   const sessionPnl = Math.round(closed.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100
+  const slotTaken = open.some((t) => t.symbol === symbol && (t.timeframe === primaryTf || !t.timeframe))
   const canPaper = Boolean(report && price != null && risk && !risk.blocked && checks.every(Boolean)
-    && (report.verdict === "BUY" || report.verdict === "SELL"))
+    && (report.verdict === "BUY" || report.verdict === "SELL") && !slotTaken)
+  const priceFor = (s: SymbolId) => (s === symbol && price != null ? price : prices[s] ?? null)
+  const autoSettings = { balance: num(balance), riskPct: num(riskPct, 1), dailyLimitPct: num(dailyLimit, 3) }
+  const pausedNow = lossPause(trades, new Date())
+  const limitHitNow = dailyLimitHit(trades, autoSettings, new Date())
 
   function applyPlan() {
     if (!report?.plan) return
@@ -202,17 +305,25 @@ export function CockpitPro() {
   }
   function openPaper(direction: Direction) {
     if (price == null || !risk) return
+    const stopLoss = num(sl, price)
     setTrades((t) => [{
       id: crypto.randomUUID(), symbol, direction, lot: risk.lot, entry: price,
-      stopLoss: num(sl, price), takeProfit: tp ? num(tp) : null,
+      stopLoss, takeProfit: tp ? num(tp) : null,
       openedAt: new Date().toISOString(), closedAt: null, exit: null, pnl: null,
+      timeframe: primaryTf, auto: false, score: report?.score,
+      riskAmount: Math.round(Math.abs(price - stopLoss) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
+      rMultiple: null, closeReason: null,
     }, ...t])
-    setChecks(CHECKS.map(() => false)); setSection("Paper")
+    // Com auto ligado a checklist mantém-se (senão o auto parava de abrir).
+    if (!autoEnabled) setChecks(CHECKS.map(() => false))
+    setSection("Paper")
   }
   function closePaper(id: string) {
-    if (price == null) return
-    setTrades((ts) => ts.map((t) => t.id === id && !t.closedAt
-      ? { ...t, closedAt: new Date().toISOString(), exit: price, pnl: paperPnl(t, price) } : t))
+    setTrades((ts) => ts.map((t) => {
+      if (t.id !== id || t.closedAt) return t
+      const p = priceFor(t.symbol)
+      return p == null ? t : closeTrade(t, p, "manual", new Date())
+    }))
   }
   async function runBacktest() {
     setBtBusy(true); setBtError(null)
@@ -224,8 +335,8 @@ export function CockpitPro() {
     } catch (e) { setBtError(e instanceof Error ? e.message : "erro") } finally { setBtBusy(false) }
   }
   function exportJournal() {
-    const rows = [["fecho", "simbolo", "direcao", "lote", "entrada", "saida", "pnl_eur", "nota"],
-      ...closed.map((t) => [t.closedAt ?? "", t.symbol, t.direction, String(t.lot), String(t.entry), String(t.exit ?? ""), String(t.pnl ?? ""), (notes[t.id] ?? "").replaceAll(";", ",")])]
+    const rows = [["fecho", "simbolo", "tf", "auto", "direcao", "lote", "entrada", "saida", "pnl_eur", "r", "motivo_fecho", "nota"],
+      ...closed.map((t) => [t.closedAt ?? "", t.symbol, t.timeframe ?? "", t.auto ? "sim" : "nao", t.direction, String(t.lot), String(t.entry), String(t.exit ?? ""), String(t.pnl ?? ""), String(rMultiple(t) ?? ""), closeReasonLabel(t.closeReason), (notes[t.id] ?? "").replaceAll(";", ",")])]
     const blob = new Blob([rows.map((r) => r.join(";")).join("\n")], { type: "text/csv" })
     const a = document.createElement("a")
     a.href = URL.createObjectURL(blob); a.download = "journal-paper.csv"; a.click()
@@ -267,6 +378,12 @@ export function CockpitPro() {
               Sem MT5 ligado — só paper. Sinais são leitura probabilística transparente, sem promessa de resultado.
               {report && <> Atualizado {new Date(report.updatedAt).toLocaleTimeString("pt-PT")}.</>}
             </p>
+            <button onClick={() => setSection("Paper")} aria-pressed={autoEnabled}
+              className={`mt-1.5 rounded-full border px-2.5 py-1 text-[11px] font-black tracking-wide transition ${autoEnabled ? "border-emerald-400/60 bg-emerald-400/10 text-emerald-300" : "border-border text-muted-foreground hover:bg-secondary/60"}`}>
+              AUTO-PAPER {autoEnabled ? "LIGADO" : "DESLIGADO"}
+              {openAuto(trades).length > 0 ? ` · ${openAuto(trades).length} posição(ões) auto aberta(s)` : ""}
+              {pausedNow ? " · PAUSA (2 losses)" : limitHitNow ? " · LIMITE DIÁRIO" : ""}
+            </button>
           </div>
           {report && <Gauge score={report.score} />}
           {report && <Donut value={report.confidence} label="confiança (concordância TFs, não prob. de ganho)" />}
@@ -307,7 +424,11 @@ export function CockpitPro() {
         ))}
       </nav>
 
-      {!report && <p className="p-6 text-sm text-muted-foreground">A obter velas 1m/5m/15m/30m/1h/4h/1d do feed gratuito…</p>}
+      {!report && section !== "Resultados" && <p className="p-6 text-sm text-muted-foreground">A obter velas 1m/5m/15m/30m/1h/4h/1d do feed gratuito…</p>}
+
+      {section === "Resultados" && (
+        <ResultsPanel trades={trades} prices={{ XAUUSD: priceFor("XAUUSD"), BTCUSD: priceFor("BTCUSD") }} />
+      )}
 
       {report && section === "Cockpit" && (
         <div className="grid gap-3 xl:grid-cols-2">
@@ -497,6 +618,70 @@ export function CockpitPro() {
       )}
 
       {report && (section === "Risco" || section === "Paper") && (
+        <div className="space-y-3">
+        <section className={`${card} ${autoEnabled ? "border-emerald-400/40" : ""}`}>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-sm font-black uppercase tracking-wide">Auto-paper — trades simulados automáticos</h2>
+            <button onClick={() => setAutoEnabled(!autoEnabled)} aria-pressed={autoEnabled}
+              className={`rounded-lg px-4 py-2 text-sm font-black transition ${autoEnabled ? "bg-red-500 text-black hover:bg-red-400" : "bg-emerald-500 text-black hover:bg-emerald-400"}`}>
+              {autoEnabled ? "Desligar auto-paper" : "Ligar auto-paper"}
+            </button>
+            <span className={`text-[12px] font-bold ${autoEnabled ? "text-emerald-300" : "text-muted-foreground"}`}>
+              {autoEnabled ? "A seguir XAUUSD + BTCUSD em 1m/5m/15m em simultâneo" : "Desligado — nada abre sozinho"}
+            </span>
+          </div>
+          <p className="mt-2 text-[12.5px] text-muted-foreground">
+            Ligado, segue em simultâneo 1m/5m/15m em XAUUSD e BTCUSD (independente do TF principal do gráfico)
+            e abre sozinho só em veredito BUY/SELL válido com plano, risco e checklist ok e calendário
+            sem notícia — máx. 1 posição por símbolo+TF (até 6; TFs diferentes podem estar em direções opostas).
+            O risco aberto total nunca passa o limite diário: com risco {riskPct}%/trade e limite {dailyLimit}%/dia
+            cabem ~{Math.max(0, Math.min(6, Math.floor(num(dailyLimit, 3) / Math.max(0.01, num(riskPct, 1)))))} posições simultâneas por esse teto (prioridade 15m → 5m → 1m).
+            Acompanha o preço do feed (~15s) e fecha por SL/TP, invalidação do sinal ou time-stop
+            (48 velas do TF, máx. 7 dias), registando PnL/R no journal. Pausa após 2 losses seguidos
+            e ao atingir o limite diário (retoma no dia seguinte). Mock nunca abre nem fecha.
+            <b className="text-foreground"> Sem MT5 real — só simulação.</b> Desligar trava aberturas novas;
+            posições auto abertas continuam a ser geridas até fechar (ou fecha à mão abaixo).
+          </p>
+          <div className="mt-2 space-y-1 text-[12.5px]">
+            {autoEnabled && !checks.every(Boolean) && (
+              <p className="font-semibold text-amber-300">⚠ Checklist pré-trade incompleta — o auto não abre até marcares os 4 itens abaixo (a checklist é por sessão, não fica guardada).</p>
+            )}
+            {pausedNow && <p className="font-semibold text-red-400">⛔ Pausa após 2 losses consecutivos — novas aberturas só no dia seguinte.</p>}
+            {limitHitNow && <p className="font-semibold text-red-400">⛔ Limite diário de perda atingido (hoje {fmt(dayPnl(trades))} €) — parar hoje.</p>}
+            {autoEnabled && checks.every(Boolean) && !pausedNow && !limitHitNow && autoBlock.length === 0 && (
+              <p className="text-muted-foreground">À espera de veredito BUY/SELL válido em 1m/5m/15m (atual {symbol} {primaryTf} ★: {report.verdict}, score {signed(report.score)}).</p>
+            )}
+            {autoBlock.map((b) => <p key={b} className="font-semibold text-amber-300">⚠ {b}</p>)}
+          </div>
+          {openAuto(trades).length > 0 && (
+            <div className="mt-2 space-y-1.5">
+              {openAuto(trades).map((t) => {
+                const p = priceFor(t.symbol)
+                const deadline = new Date(new Date(t.openedAt).getTime() + timeStopMinutes(t.timeframe ?? "15m") * 60_000)
+                return (
+                  <p key={t.id} className="rounded-lg border border-border/60 p-2 text-[12.5px]">
+                    <b className={t.direction === "BUY" ? "text-emerald-400" : "text-red-400"}>{t.direction} {t.symbol} {t.timeframe}</b>
+                    {" "}{t.lot} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)} · TP {fmt(t.takeProfit)} · risco {fmt(t.riskAmount)} €
+                    {p != null && <> · agora {fmt(p)} (<b className={paperPnl(t, p) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(paperPnl(t, p), 2)} €</b>)</>}
+                    {" "}· time-stop {deadline.toLocaleString("pt-PT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                )
+              })}
+            </div>
+          )}
+          {autoEvents.length > 0 && (
+            <ul className="mt-2 space-y-0.5 text-[12px] text-muted-foreground">
+              {autoEvents.slice(0, 8).map((e, i) => (
+                <li key={`${e.at}-${i}`}>{new Date(e.at).toLocaleString("pt-PT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })} · {e.text}</li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-2 text-[11.5px] text-muted-foreground">
+            Estado guardado neste browser (localStorage): toggle, saldo/risco/limite, trades, journal e eventos.
+            O auto só corre com esta página aberta; movimentos entre polls (~15–30s) podem não ser apanhados
+            e não há spread/slippage simulados. Outro browser/dispositivo tem estado separado.
+          </p>
+        </section>
         <div className="grid gap-3 lg:grid-cols-2">
           <section className={card}>
             <h2 className="mb-2 text-sm font-black uppercase tracking-wide">Risco — calculadora de lote</h2>
@@ -535,27 +720,37 @@ export function CockpitPro() {
                 className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-black text-black transition disabled:opacity-30">BUY paper</button>
               <button disabled={!canPaper || report.verdict !== "SELL"} onClick={() => openPaper("SELL")}
                 className="rounded-lg bg-red-500 px-4 py-2 text-sm font-black text-black transition disabled:opacity-30">SELL paper</button>
-              {!canPaper && <span className="self-center text-[12px] text-muted-foreground">Só com veredito BUY/SELL, risco válido e checklist completa.</span>}
+              {!canPaper && <span className="self-center text-[12px] text-muted-foreground">
+                {slotTaken ? `Já há posição aberta em ${symbol} ${primaryTf} (máx. 1 por símbolo+TF).` : "Só com veredito BUY/SELL, risco válido e checklist completa."}
+              </span>}
             </div>
-            {open.map((t) => (
-              <div key={t.id} className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border/60 p-2 text-sm">
-                <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction}</span>
-                <span>{t.symbol} {t.lot} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)}{t.takeProfit ? ` · TP ${fmt(t.takeProfit)}` : ""}</span>
-                <span className={(price != null && t.symbol === symbol && paperPnl(t, price) >= 0) ? "font-mono text-emerald-400" : "font-mono text-red-400"}>
-                  {price != null && t.symbol === symbol ? `${signed(paperPnl(t, price), 2)} €` : "muda de símbolo para fechar ao preço atual"}
-                </span>
-                <button disabled={price == null || t.symbol !== symbol} onClick={() => closePaper(t.id)}
-                  className="rounded-md border border-border px-2 py-1 text-xs font-bold disabled:opacity-30">Fechar</button>
-              </div>
-            ))}
-            {closed.slice(0, 8).map((t) => (
-              <p key={t.id} className="mt-1.5 text-[12.5px] text-muted-foreground">
-                {t.closedAt?.slice(0, 16).replace("T", " ")} · {t.direction} {t.symbol} {t.lot} · {fmt(t.entry)} → {fmt(t.exit)} ·{" "}
-                <strong className={(t.pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(t.pnl ?? 0, 2)} €</strong>
-              </p>
-            ))}
+            {open.map((t) => {
+              const p = priceFor(t.symbol)
+              return (
+                <div key={t.id} className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border/60 p-2 text-sm">
+                  <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction}</span>
+                  <span>{t.symbol} {t.timeframe ?? ""}{t.auto ? " · AUTO" : ""} {t.lot} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)}{t.takeProfit ? ` · TP ${fmt(t.takeProfit)}` : ""}</span>
+                  <span className={(p != null && paperPnl(t, p) >= 0) ? "font-mono text-emerald-400" : "font-mono text-red-400"}>
+                    {p != null ? `${signed(paperPnl(t, p), 2)} €` : "sem preço real agora"}
+                  </span>
+                  <button disabled={p == null} onClick={() => closePaper(t.id)}
+                    className="rounded-md border border-border px-2 py-1 text-xs font-bold disabled:opacity-30">Fechar</button>
+                </div>
+              )
+            })}
+            {closed.slice(0, 8).map((t) => {
+              const r = rMultiple(t)
+              return (
+                <p key={t.id} className="mt-1.5 text-[12.5px] text-muted-foreground">
+                  {t.closedAt?.slice(0, 16).replace("T", " ")} · {t.direction} {t.symbol} {t.timeframe ?? ""}{t.auto ? " AUTO" : ""} {t.lot} · {fmt(t.entry)} → {fmt(t.exit)} ·{" "}
+                  <strong className={(t.pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(t.pnl ?? 0, 2)} €</strong>
+                  {r != null && <> · {signed(r, 2)}R</>}{t.closeReason ? <> · {closeReasonLabel(t.closeReason)}</> : null}
+                </p>
+              )
+            })}
             {trades.length === 0 && <p className="mt-2 text-[12.5px] text-muted-foreground">Sem trades paper ainda. Histórico fica neste browser (localStorage).</p>}
           </section>
+        </div>
         </div>
       )}
 
@@ -564,8 +759,9 @@ export function CockpitPro() {
           <div className="flex flex-wrap items-center gap-3">
             <h2 className="text-sm font-black uppercase tracking-wide">Journal paper</h2>
             <p className="text-[12.5px] text-muted-foreground">
-              {closed.length} fechados · win rate {closed.length ? `${Math.round((closed.filter((t) => (t.pnl ?? 0) > 0).length / closed.length) * 100)}%` : "—"}
+              {closed.length} fechados ({closed.filter((t) => t.auto).length} auto) · win rate {closed.length ? `${Math.round((closed.filter((t) => (t.pnl ?? 0) > 0).length / closed.length) * 100)}%` : "—"}
               {" "}· PnL total <b className={sessionPnl >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(sessionPnl, 2)} €</b>
+              {" "}· total {signed(closed.reduce((s, t) => s + (rMultiple(t) ?? 0), 0), 2)}R
               {" "}· média/trade {closed.length ? `${signed(sessionPnl / closed.length, 2)} €` : "—"} (só paper real registado, sem performance inventada)
             </p>
             <button onClick={exportJournal} disabled={!closed.length}
@@ -573,17 +769,22 @@ export function CockpitPro() {
           </div>
           {closed.length === 0 && <p className="mt-2 text-sm text-muted-foreground">Fecha trades paper para o journal começar. Notas ficam neste browser.</p>}
           <div className="mt-2 space-y-2">
-            {closed.map((t) => (
+            {closed.map((t) => {
+              const r = rMultiple(t)
+              return (
               <div key={t.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 p-2.5 text-sm">
                 <span className="text-muted-foreground">{t.closedAt?.slice(0, 16).replace("T", " ")}</span>
-                <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction} {t.symbol}</span>
+                <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction} {t.symbol} {t.timeframe ?? ""}{t.auto ? " AUTO" : ""}</span>
                 <span className="font-mono">{t.lot} · {fmt(t.entry)} → {fmt(t.exit)}</span>
                 <strong className={`font-mono ${(t.pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(t.pnl ?? 0, 2)} €</strong>
+                {r != null && <span className={`font-mono font-bold ${r >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(r, 2)}R</span>}
+                {t.closeReason && <span className="text-[12px] text-muted-foreground">{closeReasonLabel(t.closeReason)}</span>}
                 <input aria-label="Nota do trade" placeholder="Nota: o que correu bem/mal?"
                   className="min-w-48 flex-1 rounded-md border border-border bg-background/60 px-2 py-1 text-sm"
                   value={notes[t.id] ?? ""} onChange={(e) => setNotes({ ...notes, [t.id]: e.target.value })} />
               </div>
-            ))}
+              )
+            })}
           </div>
         </section>
       )}

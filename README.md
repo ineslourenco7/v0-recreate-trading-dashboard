@@ -24,6 +24,26 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   R:R mínimo 1.5, checklist pré-trade obrigatória.
 - **Paper trading**: abrir/fechar ao preço do feed, PnL de sessão/dia e
   histórico em localStorage (neste browser). **Sem MT5 real, sem execução.**
+- **Auto-paper** (toggle na secção Paper, aprovado pela utilizadora): segue
+  trades simulados automaticamente em XAUUSD+BTCUSD nos TFs 1m/5m/15m em
+  simultâneo (`/api/copilot/scan`, velas reutilizadas por símbolo),
+  independente do TF principal do gráfico.
+  Abre só em BUY/SELL válido com plano, risco (lote/R:R ≥1.5), checklist
+  completa e calendário ok; máx. 1 posição por símbolo+TF (até 6, risco
+  aberto total ≤ limite diário com prioridade 15m→5m→1m, cooldown de
+  1 vela após fecho no mesmo símbolo+TF). Acompanha o preço do feed (~15s, `/api/price`) e fecha por
+  SL (preço observado), TP (ao nível), invalidação (score inverte além de
+  ∓32) ou time-stop (48 velas do TF, máx. 7 dias), registando PnL, R e
+  motivo no journal/CSV. Pausa após 2 losses seguidos e no limite diário
+  (retoma no dia seguinte). Mock nunca abre nem fecha. Desligar trava
+  aberturas; fechos de gestão continuam. Estado (toggle, saldo/risco,
+  trades, eventos) em localStorage — só corre com a página aberta, sem
+  spread/slippage; checklist é por sessão. Motor puro em `lib/autopaper.ts`.
+- **Resultados** (secção própria): curva acumulada PnL €/R, barras por
+  trade, winrate/profit factor/drawdown/R médio no total e por TF
+  (1m/5m/15m) e por símbolo, e tabela de todas as trades filtrável por
+  TF/símbolo/estado (abertas com PnL ao preço atual). Stats só de trades
+  fechados registados; motor puro em `lib/results.ts`.
 - Painéis secundários antigos continuam demo/mock assinalados; não alimentam
   o veredito nem performance inventada.
 
