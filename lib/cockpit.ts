@@ -220,6 +220,14 @@ export interface PaperTrade {
   peakPrice?: number | null
   /** Custos simulados acumulados em € (spread/slippage, ver execution.ts). */
   costsEur?: number
+  /**
+   * Banca paper (€) à entrada — base da normalização dos relatórios para
+   * banca 1000 (lib/reports.ts). Trades antigos sem este campo foram
+   * dimensionados na escala de 10000 e dividem por 10, assinalados.
+   */
+  bankEur?: number
+  /** Resumo dos gates/decisão à entrada (score, transição, sessão, …). */
+  gateSummary?: string
 }
 
 export function paperPnl(t: Pick<PaperTrade, "symbol" | "direction" | "lot" | "entry">, exit: number): number {

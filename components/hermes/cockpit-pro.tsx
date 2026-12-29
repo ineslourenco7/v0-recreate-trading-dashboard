@@ -12,6 +12,10 @@ import {
 } from "@/lib/autopaper"
 import { costModelLabel, entryFill, marketFillCost } from "@/lib/execution"
 import { ResultsPanel } from "./results-panel"
+import {
+  buildTradesCsv, gateDecision, isLegacyScale, lisbonDay, mergeDecisions,
+  normalizedPnl, todayLisbon, type DecisionEntry,
+} from "@/lib/reports"
 import type { BacktestResult, SignalReport, Timeframe } from "@/lib/signals"
 import type { Candle } from "@/lib/indicators"
 import { CandleChartPro, type ChartToggles } from "./candle-chart-pro"
@@ -24,6 +28,8 @@ const NOTES = "tradingroom-journal-notes-v1"
 const TF_STORE = "tradingroom-primary-tf-v1"
 /** Toggle auto-paper + saldo/risco/limite + registo de eventos (neste browser). */
 const AUTO_STORE = "tradingroom-autopaper-v1"
+/** Registo de decisões/gates do auto (máx. 500, neste browser). */
+const DECISIONS_STORE = "tradingroom-decisions-v1"
 const ALL_TF: Timeframe[] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
 const CHECKS = ["Plano definido (entrada/SL/TP)", "Sem notícia de alto impacto na janela", "Risco dentro do limite", "Estado emocional calmo"]
 
@@ -151,7 +157,7 @@ export function CockpitPro() {
   const [primaryTf, setPrimaryTf] = useState<Timeframe>("15m")
   const [range, setRange] = useState(120)
   const [toggles, setToggles] = useState<ChartToggles>({ ema: true, bb: true, vwap: true, levels: true, volume: true })
-  const [balance, setBalance] = useState("10000")
+  const [balance, setBalance] = useState("1000")
   const [riskPct, setRiskPct] = useState("1")
   const [dailyLimit, setDailyLimit] = useState("3")
   const [sl, setSl] = useState("")
@@ -165,6 +171,7 @@ export function CockpitPro() {
   const [btError, setBtError] = useState<string | null>(null)
   const [autoEnabled, setAutoEnabled] = useState(false)
   const [autoEvents, setAutoEvents] = useState<AutoEvent[]>([])
+  const [decisions, setDecisions] = useState<DecisionEntry[]>([])
   const [alerts, setAlerts] = useState<(AutoEvent & { id: string })[]>([])
   const [alertsEnabled, setAlertsEnabled] = useState(true)
   const alertsEnabledRef = useRef(true)
@@ -177,7 +184,7 @@ export function CockpitPro() {
   const tradesRef = useRef<PaperTrade[]>([])
   const signalStatesRef = useRef<AutoSignalStates>({})
   const hydratedRef = useRef(false)
-  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 10000, riskPct: 1, dailyLimitPct: 3 })
+  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 1000, riskPct: 1, dailyLimitPct: 3 })
   useEffect(() => { tradesRef.current = trades }, [trades])
   useEffect(() => {
     autoRef.current = {
@@ -190,13 +197,21 @@ export function CockpitPro() {
     const id = setTimeout(() => {
       try { setTrades(JSON.parse(localStorage.getItem(STORE) ?? "[]")) } catch { setTrades([]) }
       try { setNotes(JSON.parse(localStorage.getItem(NOTES) ?? "{}")) } catch { setNotes({}) }
+      try {
+        const savedDecisions = JSON.parse(localStorage.getItem(DECISIONS_STORE) ?? "[]")
+        if (Array.isArray(savedDecisions)) setDecisions(savedDecisions.slice(0, 500))
+      } catch { setDecisions([]) }
       const savedTf = localStorage.getItem(TF_STORE) as Timeframe | null
       if (savedTf && ALL_TF.includes(savedTf)) setPrimaryTf(savedTf)
       try {
         const saved = JSON.parse(localStorage.getItem(AUTO_STORE) ?? "null")
         if (saved) {
           setAutoEnabled(Boolean(saved.enabled))
-          if (saved.balance) setBalance(String(saved.balance))
+          // Migração banca 1000: o default antigo era 10000; trades antigos
+          // ficam assinalados legado ÷10 nos relatórios. Se ela voltar a pôr
+          // 10000 à mão, bank1000=true impede nova migração.
+          if (saved.balance) setBalance(
+            Number(saved.balance) === 10000 && !saved.bank1000 ? "1000" : String(saved.balance))
           if (saved.riskPct) setRiskPct(String(saved.riskPct))
           if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
           if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
@@ -214,12 +229,13 @@ export function CockpitPro() {
   }, [])
   useEffect(() => { if (hydrated) localStorage.setItem(STORE, JSON.stringify(trades)) }, [trades, hydrated])
   useEffect(() => { if (hydrated) localStorage.setItem(NOTES, JSON.stringify(notes)) }, [notes, hydrated])
+  useEffect(() => { if (hydrated) localStorage.setItem(DECISIONS_STORE, JSON.stringify(decisions)) }, [decisions, hydrated])
   useEffect(() => { localStorage.setItem(TF_STORE, primaryTf) }, [primaryTf])
   useEffect(() => {
     if (!hydrated) return
     localStorage.setItem(AUTO_STORE, JSON.stringify({
       enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
-      signalStates, alertsEnabled,
+      signalStates, alertsEnabled, bank1000: true,
     }))
   }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, alertsEnabled, hydrated])
 
@@ -246,6 +262,12 @@ export function CockpitPro() {
       }
     }
     if (result.blockReasons) setAutoBlock(result.blockReasons)
+    const nowIso = new Date().toISOString()
+    const incoming: DecisionEntry[] = [
+      ...result.events.map((e) => ({ at: e.at, kind: e.kind, text: e.text })),
+      ...(result.blockReasons ?? []).map((r) => gateDecision(r, nowIso)),
+    ]
+    if (incoming.length) setDecisions((d) => mergeDecisions(d, incoming))
     if (result.signalStates) {
       signalStatesRef.current = result.signalStates
       setSignalStates(result.signalStates)
@@ -342,7 +364,10 @@ export function CockpitPro() {
 
   const open = trades.filter((t) => !t.closedAt)
   const closed = trades.filter((t) => t.closedAt)
-  const sessionPnl = Math.round(closed.reduce((s, t) => s + (t.pnl ?? 0), 0) * 100) / 100
+  const sessionPnl = Math.round(closed.reduce((s, t) => s + (normalizedPnl(t) ?? 0), 0) * 100) / 100
+  const todayNormPnl = Math.round(closed
+    .filter((t) => t.closedAt && lisbonDay(t.closedAt) === todayLisbon())
+    .reduce((s, t) => s + (normalizedPnl(t) ?? 0), 0) * 100) / 100
   const slotTaken = open.some((t) => t.symbol === symbol && (t.timeframe === primaryTf || !t.timeframe))
   const canPaper = Boolean(report && price != null && risk && !risk.blocked && checks.every(Boolean)
     && (report.verdict === "BUY" || report.verdict === "SELL") && !slotTaken)
@@ -372,7 +397,8 @@ export function CockpitPro() {
       timeframe: primaryTf, auto: false, score: report?.score,
       confidence: report?.confidence,
       riskAmount: Math.round((Math.abs(fill - stopLoss) + marketFillCost(symbol)) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
-      rMultiple: null, closeReason: null,
+      rMultiple: null, closeReason: null, bankEur: num(balance),
+      gateSummary: `manual · checklist completa · veredito ${report?.verdict ?? "?"} score ${report?.score ?? "?"} · confiança ${report?.confidence ?? "?"} · banca ${num(balance)} € · risco ${riskPct}%${report?.plan?.invalidation ? ` · invalidação: ${report.plan.invalidation}` : ""}`,
     }, ...t])
     // Com auto ligado a checklist mantém-se (senão o auto parava de abrir).
     if (!autoEnabled) setChecks(CHECKS.map(() => false))
@@ -395,11 +421,9 @@ export function CockpitPro() {
     } catch (e) { setBtError(e instanceof Error ? e.message : "erro") } finally { setBtBusy(false) }
   }
   function exportJournal() {
-    const rows = [["fecho", "simbolo", "tf", "auto", "direcao", "lote", "entrada", "saida", "pnl_eur", "r", "motivo_fecho", "score", "confianca", "custos_simulados_eur", "parcial_realizado_eur", "nota"],
-      ...closed.map((t) => [t.closedAt ?? "", t.symbol, t.timeframe ?? "", t.auto ? "sim" : "nao", t.direction, String(t.originalLot ?? t.lot), String(t.entry), String(t.exit ?? ""), String(t.pnl ?? ""), String(rMultiple(t) ?? ""), closeReasonLabel(t.closeReason), String(t.score ?? ""), String(t.confidence ?? ""), String(t.costsEur ?? ""), String(t.realizedPnl ?? ""), (notes[t.id] ?? "").replaceAll(";", ",")])]
-    const blob = new Blob([rows.map((r) => r.join(";")).join("\n")], { type: "text/csv" })
+    const blob = new Blob([buildTradesCsv(trades, notes)], { type: "text/csv" })
     const a = document.createElement("a")
-    a.href = URL.createObjectURL(blob); a.download = "journal-paper.csv"; a.click()
+    a.href = URL.createObjectURL(blob); a.download = "registo-paper-banca1000.csv"; a.click()
     URL.revokeObjectURL(a.href)
   }
 
@@ -514,7 +538,8 @@ export function CockpitPro() {
       {!report && section !== "Resultados" && <p className="p-6 text-sm text-muted-foreground">A obter velas 1m/5m/15m/30m/1h/4h/1d do feed gratuito…</p>}
 
       {section === "Resultados" && (
-        <ResultsPanel trades={trades} prices={Object.fromEntries(SYMBOLS.map((s) => [s, priceFor(s)]))} />
+        <ResultsPanel trades={trades} decisions={decisions} notes={notes}
+          prices={Object.fromEntries(SYMBOLS.map((s) => [s, priceFor(s)]))} />
       )}
 
       {report && section === "Cockpit" && (
@@ -782,7 +807,7 @@ export function CockpitPro() {
               <p className="font-semibold text-amber-300">⚠ Checklist pré-trade incompleta — o auto não abre até marcares os 4 itens abaixo (a checklist é por sessão, não fica guardada).</p>
             )}
             {pausedNow && <p className="font-semibold text-red-400">⛔ Pausa após 2 losses consecutivos — novas aberturas só no dia seguinte.</p>}
-            {limitHitNow && <p className="font-semibold text-red-400">⛔ Limite diário de perda atingido (hoje {fmt(dayPnl(trades))} €) — parar hoje.</p>}
+            {limitHitNow && <p className="font-semibold text-red-400">⛔ Limite diário de perda atingido (hoje {fmt(todayNormPnl)} € normalizado banca 1000) — parar hoje.</p>}
             {autoEnabled && autoBlock.length === 0 && (
               <p className="text-muted-foreground">À espera de transição fresca BUY/SELL em fecho de vela 1m/5m/15m…</p>
             )}
@@ -886,7 +911,7 @@ export function CockpitPro() {
           </section>
           <section className={card}>
             <h2 className="text-sm font-black uppercase tracking-wide">
-              Paper trading · PnL sessão {fmt(sessionPnl)} € · hoje {fmt(dayPnl(trades))} € · losses seguidos {consecutiveLosses(trades)}
+              Paper trading · PnL sessão {fmt(sessionPnl)} € norm. banca1000 · hoje {fmt(todayNormPnl)} € norm. · losses seguidos {consecutiveLosses(trades)}
             </h2>
             <div className="mt-2 flex flex-wrap gap-2">
               <button disabled={!canPaper || report.verdict !== "BUY"} onClick={() => openPaper("BUY")}
@@ -916,7 +941,8 @@ export function CockpitPro() {
               return (
                 <p key={t.id} className="mt-1.5 text-[12.5px] text-muted-foreground">
                   {t.closedAt?.slice(0, 16).replace("T", " ")} · {t.direction} {t.symbol} {t.timeframe ?? ""}{t.auto ? " AUTO" : ""} {t.lot} · {fmt(t.entry)} → {fmt(t.exit)} ·{" "}
-                  <strong className={(t.pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(t.pnl ?? 0, 2)} €</strong>
+                  <strong className={(normalizedPnl(t) ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(normalizedPnl(t) ?? 0, 2)} € norm.</strong>
+                  {isLegacyScale(t) && <span className="ml-1 rounded-full border border-amber-400/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">legado ÷10</span>}
                   {r != null && <> · {signed(r, 2)}R</>}{t.closeReason ? <> · {closeReasonLabel(t.closeReason)}</> : null}
                 </p>
               )
@@ -933,7 +959,7 @@ export function CockpitPro() {
             <h2 className="text-sm font-black uppercase tracking-wide">Journal paper</h2>
             <p className="text-[12.5px] text-muted-foreground">
               {closed.length} fechados ({closed.filter((t) => t.auto).length} auto) · win rate {closed.length ? `${Math.round((closed.filter((t) => (t.pnl ?? 0) > 0).length / closed.length) * 100)}%` : "—"}
-              {" "}· PnL total <b className={sessionPnl >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(sessionPnl, 2)} €</b>
+              {" "}· PnL total normalizado banca1000 <b className={sessionPnl >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(sessionPnl, 2)} €</b>
               {" "}· total {signed(closed.reduce((s, t) => s + (rMultiple(t) ?? 0), 0), 2)}R
               {" "}· média/trade {closed.length ? `${signed(sessionPnl / closed.length, 2)} €` : "—"} (só paper real registado, sem performance inventada)
             </p>
@@ -949,7 +975,8 @@ export function CockpitPro() {
                 <span className="text-muted-foreground">{t.closedAt?.slice(0, 16).replace("T", " ")}</span>
                 <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction} {t.symbol} {t.timeframe ?? ""}{t.auto ? " AUTO" : ""}</span>
                 <span className="font-mono">{t.lot} · {fmt(t.entry)} → {fmt(t.exit)}</span>
-                <strong className={`font-mono ${(t.pnl ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(t.pnl ?? 0, 2)} €</strong>
+                <strong className={`font-mono ${(normalizedPnl(t) ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(normalizedPnl(t) ?? 0, 2)} € norm.</strong>
+                {isLegacyScale(t) && <span className="rounded-full border border-amber-400/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">legado escala 10000 ÷10 (bruto {signed(t.pnl ?? 0, 2)} €)</span>}
                 {r != null && <span className={`font-mono font-bold ${r >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(r, 2)}R</span>}
                 {t.closeReason && <span className="text-[12px] text-muted-foreground">{closeReasonLabel(t.closeReason)}</span>}
                 <input aria-label="Nota do trade" placeholder="Nota: o que correu bem/mal?"

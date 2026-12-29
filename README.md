@@ -91,14 +91,30 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   aberturas; gestão continua. Estado (toggle, saldo/risco, trades, eventos,
   alertas, último veredito por símbolo+TF) em localStorage — só corre com a
   página aberta; checklist é por sessão. Motor puro em `lib/autopaper.ts`.
-- **Resultados** (secção própria): curva acumulada PnL €/R, barras por
-  trade, winrate/profit factor/drawdown/R médio no total e por TF
-  (1m/5m/15m) e por símbolo (XAU/BTC/US100/US30), **calibração do score** (buckets |score|
-  55–64/65–74/≥75 com winrate/R médio e veredito de amostra — <30/bucket não
-  conclui nem ajusta limiares) e tabela de todas as trades filtrável por
-  TF/símbolo/estado (abertas com PnL estimado incl. parcial realizado e custo
-  de saída). Stats só de trades fechados registados; motor puro em
-  `lib/results.ts`.
+- **Relatórios Diário/Semanal/Registo completo** (secção Resultados,
+  `lib/reports.ts`): resultado de hoje e de cada dia, balanço de cada semana
+  ISO (seg–dom) e registo de todas as trades — dias/semanas em
+  Europe/Lisbon pelo fecho. **PnL normalizado para banca de 1000 €** (saldo
+  paper default/migrado para 1000; trades novos registam a banca à entrada;
+  trades antigos da escala 10000 dividem por 10 e ficam assinalados
+  «legado», com bruto e normalizado lado a lado no registo/exports; R não
+  muda com a escala). Cada período: PnL € e % da banca, banca normalizada
+  no fim, trades abertos/fechados, W/L, winrate, profit factor, R
+  total/médio, max drawdown, breakdown por TF (1m/5m/15m) e símbolo
+  (XAU/BTC/US100/US30) e as trades do período com a decisão/gates de cada
+  uma. **Registo de decisões/gates** persistido neste browser (máx. 500):
+  aberturas/fechos/parciais/breakeven/trailing do auto e mudanças de motivo
+  de gate por símbolo+TF (o mesmo «à espera» não se repete a cada poll);
+  trades novos guardam o resumo dos gates que passaram à entrada (transição
+  fresca, score, confiança, TFs alinhados, RSI, sessão, volatilidade,
+  qualidade do feed, custos em R, banca/risco, invalidação) e os antigos
+  mostram honestamente o que ficou registado. **Export**: registo completo
+  CSV e relatório Markdown (diário+semanal+registo+decisões). Visão geral
+  mantém curva acumulada PnL normalizado/R, barras por trade e
+  **calibração do score** (buckets |score| 55–64/65–74/≥75; <30/bucket não
+  conclui nem ajusta limiares). Stats só de trades fechados registados;
+  motores puros em `lib/results.ts` + `lib/reports.ts`. Regras/gates do
+  auto-paper inalterados — só a banca de referência e a documentação mudam.
 - Painéis secundários antigos continuam demo/mock assinalados; não alimentam
   o veredito nem performance inventada.
 

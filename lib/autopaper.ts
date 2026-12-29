@@ -443,6 +443,22 @@ export function evaluateAutoOpen(args: {
       timeframe: report.primaryTf, auto: true, riskAmount, rMultiple: null,
       closeReason: null, score: report.score, confidence: report.confidence,
       invalidation: plan.invalidation,
+      // Banca à entrada (normalização relatórios banca 1000) + gates que
+      // passaram, para o registo completo documentar a decisão.
+      bankEur: settings.balance,
+      gateSummary: [
+        `AUTO transição fresca ${args.previousSignal?.verdict ?? "?"}→${dir} em fecho de vela ${report.primaryTf}`,
+        `score ${report.score > 0 ? "+" : ""}${report.score} (≥${AUTO_MIN_SCORE})`,
+        `confiança ${report.confidence} (≥${AUTO_MIN_CONFIDENCE})`,
+        `TFs alinhados ${report.confluence.aligned}/${report.confluence.total}`,
+        `RSI ${report.primaryTf} ${report.rsi?.toFixed(0) ?? "?"}`,
+        `sessão ${report.session ?? "?"}`,
+        `volatilidade ${report.volatility?.regime ?? "?"}`,
+        `feed grau ${report.quality?.grade ?? "?"} ${report.quality?.score ?? "?"}/100`,
+        `custos sim. ${cR.toFixed(2)}R (≤${MAX_COST_R}R)`,
+        `banca ${settings.balance} € · risco ${settings.riskPct}%`,
+        `invalidação: ${plan.invalidation}`,
+      ].join(" · "),
     },
   }
 }
