@@ -205,7 +205,9 @@ export function liquiditySweeps(cs: Candle[], lookback = 60): Sweep[] {
   return out.slice(-4)
 }
 
-export type SessionName = "Ásia" | "Londres" | "Nova Iorque" | "sobreposição Londres/NY" | "fora de sessão"
+export type SessionName =
+  | "Ásia" | "Londres" | "Nova Iorque" | "sobreposição Londres/NY" | "fora de sessão"
+  | "Nova Iorque (cash)" | "fora da sessão cash NY"
 export function sessionAt(date = new Date()): { name: SessionName; utcHour: number; note: string } {
   const h = date.getUTCHours() + date.getUTCMinutes() / 60
   // Janelas UTC aproximadas (sem ajuste DST fino): Ásia 0–8, Londres 8–16:30, NY 13:30–21
@@ -214,6 +216,35 @@ export function sessionAt(date = new Date()): { name: SessionName; utcHour: numb
   if (h >= 16.5 && h < 21) return { name: "Nova Iorque", utcHour: h, note: "Sessão americana ativa." }
   if (h < 8) return { name: "Ásia", utcHour: h, note: "Liquidez tipicamente menor; ranges mais frequentes em ouro." }
   return { name: "fora de sessão", utcHour: h, note: "Baixa liquidez típica — spreads/slippage podem piorar no broker." }
+}
+
+/**
+ * Sessão cash de Nova Iorque (US100/US30): seg–sex 09:30–16:00
+ * America/New_York, com DST real via Intl (não janela UTC fixa).
+ * Feriados/early-close não estão modelados: nesses dias o feed cash
+ * fica parado e a qualidade (velas atrasadas) bloqueia aberturas.
+ */
+export function nyCashSessionAt(date = new Date()): {
+  name: SessionName; open: boolean; note: string; nyTime: string
+} {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(date)
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? ""
+  const weekday = get("weekday")
+  const minutes = Number(get("hour")) * 60 + Number(get("minute"))
+  const nyTime = `${get("hour")}:${get("minute")} NY`
+  const open = !["Sat", "Sun"].includes(weekday) && minutes >= 570 && minutes < 960
+  return open
+    ? {
+        name: "Nova Iorque (cash)", open, nyTime,
+        note: `Sessão cash NY aberta (${nyTime}; 09:30–16:00 ET) — índice cash a negociar; notícias USD pesam.`,
+      }
+    : {
+        name: "fora da sessão cash NY", open, nyTime,
+        note: `Fora da sessão cash NY (${nyTime}; seg–sex 09:30–16:00 ET) — índice cash parado no último fecho, não operar.`,
+      }
 }
 
 export function volatilityRegime(cs: Candle[]): { atrPct: number | null; percentile: number | null; regime: "baixa" | "normal" | "alta" | "extrema" | "insuficiente" } {
@@ -225,10 +256,23 @@ export function volatilityRegime(cs: Candle[]): { atrPct: number | null; percent
   return { atrPct: cur, percentile, regime: percentile >= 90 ? "extrema" : percentile >= 70 ? "alta" : percentile <= 25 ? "baixa" : "normal" }
 }
 
-/** Correlação de Pearson sobre retornos log alinhados por timestamp. */
+/**
+ * Correlação de Pearson sobre retornos log alinhados por bucket de hora:
+ * velas cash NY começam às :30 e as Binance às :00 — alinhar por timestamp
+ * exato dava n≈0 nos índices. Bucket = hora UTC da abertura da vela.
+ */
 export function correlation(a: Candle[], b: Candle[]): { value: number | null; n: number } {
-  const bm = new Map(b.map((c) => [c.t, c.c]))
-  const pairs = a.filter((c) => bm.has(c.t)).map((c) => [c.c, bm.get(c.t)!] as const)
+  const align = (key: (t: number) => number) => {
+    const bm = new Map(b.map((c) => [key(c.t), c.c]))
+    const seen = new Set<number>()
+    return a.filter((c) => {
+      const k = key(c.t)
+      if (!bm.has(k) || seen.has(k)) return false
+      seen.add(k); return true
+    }).map((c) => [c.c, bm.get(key(c.t))!] as const)
+  }
+  const exact = align((t) => t)
+  const pairs = exact.length >= 21 ? exact : align((t) => Math.floor(t / 3600_000))
   if (pairs.length < 21) return { value: null, n: pairs.length }
   const ra: number[] = [], rb: number[] = []
   for (let i = 1; i < pairs.length; i++) { ra.push(Math.log(pairs[i][0] / pairs[i - 1][0])); rb.push(Math.log(pairs[i][1] / pairs[i - 1][1])) }

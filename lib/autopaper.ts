@@ -22,7 +22,9 @@
  *   checklist pré-trade completa e risco válido (lote, R:R ≥ 1.5 já com
  *   custos simulados).
  * - Filtros de contexto: sessão (XAU fora de sessão não abre; Ásia só 15m
- *   forte), volatilidade (extrema nunca; baixa/alta bloqueiam 1m) e
+ *   forte; US100/US30 só na sessão cash NY 09:30–16:00 ET — fora dela o
+ *   índice cash está parado), volatilidade (extrema nunca; baixa/alta
+ *   bloqueiam 1m) e
  *   qualidade do feed/proxy (grau A/B obrigatório; C/blocked não abre).
  * - Exposição: máx. 1 posição por símbolo+TF, nunca direções opostas no
  *   mesmo símbolo, cap de risco agregado (≤ min(limite diário, 4× risco/
@@ -50,7 +52,7 @@
  * SL/invalidação/time-stop ao preço observado menos custo de mercado.
  */
 import {
-  CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl, paperPnl,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, dayPnl, isIndexSymbol, paperPnl,
   type CalendarState, type CloseReason, type Direction, type FeedQuality,
   type PaperTrade, type SymbolId, type Verdict,
 } from "./cockpit.ts"
@@ -64,9 +66,10 @@ export const TF_MINUTES: Record<Timeframe, number> = {
   "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440,
 }
 export const TIME_STOP_BARS = 48
-/** TFs seguidos simultaneamente pelo auto (XAU+BTC ⇒ até 6 posições). */
+/** TFs seguidos simultaneamente pelo auto (4 símbolos × 3 TFs). */
 export const AUTO_TIMEFRAMES: Timeframe[] = ["1m", "5m", "15m"]
-export const MAX_OPEN_AUTO = 6
+/** 1 por símbolo+TF: XAU/BTC/US100/US30 × 1m/5m/15m (caps de risco mandam). */
+export const MAX_OPEN_AUTO = 12
 /** Score que, invertido, invalida a leitura de entrada (limiar do veredito). */
 export const INVALIDATION_SCORE = 32
 /** Gates de entrada apertados: força mínima para o auto abrir. */
@@ -204,16 +207,15 @@ export function riskCaps(s: AutoRiskSettings): { aggregateCap: number; symbolCap
 /** Exposição aberta total (auto + manual) vs caps — para gates e UI. */
 export function exposure(trades: PaperTrade[], s: AutoRiskSettings): Exposure {
   const open = trades.filter(isOpen)
-  const bySymbol: Record<SymbolId, number> = { XAUUSD: 0, BTCUSD: 0 }
+  const bySymbol = Object.fromEntries(SYMBOLS.map((sym) => [sym, 0])) as Record<SymbolId, number>
   for (const t of open) bySymbol[t.symbol] += openRiskAmount(t)
   const caps = riskCaps(s)
   return {
     openCount: open.length,
     aggregateRisk: Math.round(open.reduce((sum, t) => sum + openRiskAmount(t), 0) * 100) / 100,
-    bySymbol: {
-      XAUUSD: Math.round(bySymbol.XAUUSD * 100) / 100,
-      BTCUSD: Math.round(bySymbol.BTCUSD * 100) / 100,
-    },
+    bySymbol: Object.fromEntries(
+      SYMBOLS.map((sym) => [sym, Math.round(bySymbol[sym] * 100) / 100]),
+    ) as Record<SymbolId, number>,
     ...caps,
   }
 }
@@ -309,6 +311,8 @@ export function evaluateAutoOpen(args: {
     // 24/7 — sem bloqueio de sessão (volatilidade/qualidade tratam do resto).
     if (!report.session)
       reasons.push("À espera: sessão de mercado desconhecida — sem abrir às cegas.")
+    else if (isIndexSymbol(report.symbol) && report.session !== "Nova Iorque (cash)")
+      reasons.push(`Fora da sessão cash NY (${report.symbol} só abre seg–sex 09:30–16:00 ET; índice cash parado fora dela).`)
     else if (report.symbol === "XAUUSD" && report.session === "fora de sessão")
       reasons.push("Fora de sessão (ouro): liquidez baixa — auto não abre.")
     else if (report.symbol === "XAUUSD" && report.session === "Ásia"

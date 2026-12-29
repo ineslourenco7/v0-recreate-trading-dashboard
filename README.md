@@ -3,13 +3,13 @@
 Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
 
 ## Estado atual: PAPER com feed real gratuito e sinais multi-timeframe
-- **Veredito** BUY/SELL/WAIT/BLOCKED (`/api/copilot/analyze?symbol=XAUUSD|BTCUSD`):
+- **Veredito** BUY/SELL/WAIT/BLOCKED (`/api/copilot/analyze?symbol=XAUUSD|BTCUSD|US100|US30`):
   seletor de TF principal 1m/5m/15m/30m/1h/4h/1d (persistido; recalcula gráfico, indicadores, veredito e entrada/SL/TP; TF principal = 50% do score) + confluência dos 7 TFs visível, score ponderado transparente
   (EMA 9/21/50 30% · estrutura HH/HL-LH/LL 20% · RSI/MACD 20% · ADX/DI 10% ·
   Bollinger/VWAP 10% · liquidez/sweeps 10%), limiar ±32 com ≥3 TFs alinhados,
   confiança = concordância (não probabilidade de ganho), plano entrada/SL/TP1/TP2/R:R
   por ATR+níveis S/R e invalidação explícita. Sessões, regime de volatilidade (ATR)
-  e correlações BTC×ouro e ×dólar (proxy inverso EURUSDT; sem DXY gratuito fiável).
+  e correlações BTC×ouro / US100×US30 e ×dólar (proxy inverso EURUSDT; sem DXY gratuito fiável).
 - **Gráfico** candlestick SVG próprio interativo (crosshair OHLC, EMA/Bollinger/VWAP/S-R/volume),
   heatmap TF×indicador, gauges, sparklines. Secções: Cockpit/Gráficos/Sinais/Risco/Paper/Journal.
 - **Backtest walk-forward** (`/api/backtest?symbol=&tf=&threshold=55`): replay do
@@ -19,24 +19,41 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   e veredito de amostra (<30 trades = insuficiente). Score de um só TF: não
   replica confluência/calendário/gestão do auto — calibrar, não prometer.
 - **Feed + qualidade**: BTC via Binance public BTCUSDT; ouro spot via Gold-API,
-  tendência/RSI via PAXGUSDT (proxy, assinalado na UI). Sem chave paga.
+  tendência/RSI via PAXGUSDT (proxy, assinalado na UI). **US100/US30** via
+  Yahoo Finance sem chave (endpoint não-oficial v8/chart): índice cash real
+  ^NDX/^DJI em tempo real na sessão NY (futuros NQ/YM do Yahoo vêm atrasados
+  ~10 min e não são usados), TFs 1m–1d (4h agregado das 1h em buckets de
+  sessão 09:30–13:30/13:30–16:00 ET), cache curta no servidor anti
+  rate-limit. Proxy assinalado: o CFD do broker pode seguir futuros fora da
+  sessão cash e divergir em pontos; volume intraday do índice vem a 0
+  (VWAP indisponível). Sem chave paga.
   Qualidade medida (grau A/B/C/blocked em `lib/feed-quality.ts`): velas por TF
   (contagem/gaps/duplicados/OHLC/idade), divergência spot↔proxy, spread do
   proxy (bookTicker). Grau visível no cabeçalho/contexto; auto só abre com A/B;
   divergência extrema no `/api/price` marca preço duvidoso e não fecha posições.
 - **Calendário**: feed semanal ForexFactory/FairEconomy (não-oficial); bloqueio
-  −30/+15 min em notícias USD de alto impacto. Calendário indisponível ⇒ WAIT;
-  feed indisponível ⇒ BLOCKED com mock assinalado. Mock nunca dá BUY/SELL.
-- **Risco**: calculadora de lote (XAUUSD 1 lote=100oz, BTCUSD 1 lote=1BTC —
-  confirmar no broker), risco/trade, limite diário, pausa após 2 losses,
+  −30/+15 min em notícias USD de alto impacto (aplica-se aos 4 símbolos).
+  Calendário indisponível ⇒ WAIT; feed indisponível ⇒ BLOCKED com mock
+  assinalado. Mock nunca dá BUY/SELL nem abre/fecha paper.
+- **Sessão NY (US100/US30)**: só operam (veredito/plano/auto/manual paper) na
+  sessão cash seg–sex 09:30–16:00 America/New_York com DST real; fora dela
+  o índice está parado no último fecho ⇒ BLOCKED e preço mock no poll.
+  Feriados/early-close não modelados: feed parado em sessão ⇒ qualidade
+  bloqueia/mock. Gaps overnight/fim de semana não penalizam a qualidade.
+- **Risco**: calculadora de lote (XAUUSD 1 lote=100oz, BTCUSD 1 lote=1BTC,
+  US100/US30 1 lote=1 unidade do índice, 1 ponto=1 $/lote — confirmar na
+  especificação do símbolo no broker, índices variam por broker),
+  risco/trade, limite diário, pausa após 2 losses,
   R:R mínimo 1.5, checklist pré-trade obrigatória.
 - **Paper trading**: abrir/fechar com fills adversos de spread/slippage
   **simulados** (`lib/execution.ts`: XAU spread 0.35 + slippage 0.10/fill de
-  mercado; BTC 25 + 10 — pressupostos, não cotação do broker; TP limite paga
+  mercado; BTC 25 + 10; US100 2 + 1 pt, US30 4 + 2 pts — pressupostos, não
+  cotação do broker; TP limite paga
   só meio spread), PnL de sessão/dia e histórico em localStorage (neste
   browser). **Sem MT5 real, sem execução.**
 - **Auto-paper** (toggle na secção Paper, aprovado pela utilizadora): segue
-  trades simulados automaticamente em XAUUSD+BTCUSD nos TFs 1m/5m/15m em
+  trades simulados automaticamente em XAUUSD+BTCUSD+US100+US30 nos TFs
+  1m/5m/15m em
   simultâneo (`/api/copilot/scan`, velas reutilizadas por símbolo),
   independente do TF principal do gráfico.
   Entradas apertadas: abre SÓ em transição fresca para BUY/SELL forte
@@ -49,10 +66,13 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   da entrada planeada, plano, risco (lote/R:R ≥1.5 já líquido de custos
   simulados; custo ida+volta >0.2R bloqueia), checklist completa, calendário
   ok, **sessão** (ouro fora de sessão não abre; Ásia só 15m com |score| ≥65;
-  BTC 24/7 sem bloqueio), **volatilidade** (extrema nunca; baixa/alta
+  BTC 24/7 sem bloqueio; US100/US30 só sessão cash NY), **volatilidade**
+  (extrema nunca; baixa/alta
   bloqueiam 1m) e **qualidade do feed A/B**. WAIT/BLOCKED/score fraco nunca
   abre; a UI mostra o motivo de espera/skip por símbolo+TF.
-  **Exposição**: máx. 1 posição por símbolo+TF, nunca direções opostas no
+  **Exposição**: máx. 1 posição por símbolo+TF (até 12 auto: 4 símbolos ×
+  3 TFs; prioridade 15m→5m→1m e XAU/BTC antes dos índices), nunca direções
+  opostas no
   mesmo símbolo, cap agregado ≤ min(limite diário, 4× risco/trade) e cap por
   símbolo ≤ 2× risco/trade contando trades manuais (prioridade 15m→5m→1m,
   cooldown de 1 vela após fecho no mesmo símbolo+TF); se o cap restante for
@@ -73,7 +93,7 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   página aberta; checklist é por sessão. Motor puro em `lib/autopaper.ts`.
 - **Resultados** (secção própria): curva acumulada PnL €/R, barras por
   trade, winrate/profit factor/drawdown/R médio no total e por TF
-  (1m/5m/15m) e por símbolo, **calibração do score** (buckets |score|
+  (1m/5m/15m) e por símbolo (XAU/BTC/US100/US30), **calibração do score** (buckets |score|
   55–64/65–74/≥75 com winrate/R médio e veredito de amostra — <30/bucket não
   conclui nem ajusta limiares) e tabela de todas as trades filtrável por
   TF/símbolo/estado (abertas com PnL estimado incl. parcial realizado e custo

@@ -25,6 +25,10 @@ export const COST_MODEL: Record<SymbolId, CostModel> = {
   XAUUSD: { spread: 0.35, slippage: 0.1 },
   // BTCUSD CFD retail varia muito (10–50 $); usamos 25 + 10.
   BTCUSD: { spread: 25, slippage: 10 },
+  // Índices CFD em sessão cash: US100 spread típico 1–2 pts, US30 2–4 pts.
+  // Assumimos o lado conservador (pontos do índice, não $/oz).
+  US100: { spread: 2, slippage: 1 },
+  US30: { spread: 4, slippage: 2 },
 }
 
 /** Custo de distância de um fill de mercado (meio spread + slippage). */

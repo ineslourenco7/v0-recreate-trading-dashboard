@@ -3,7 +3,7 @@
  * winrate/profit factor/drawdown/curva; abertos aparecem na tabela).
  * Funções puras e testadas — sem performance inventada.
  */
-import type { PaperTrade, SymbolId } from "./cockpit.ts"
+import { SYMBOLS, type PaperTrade } from "./cockpit.ts"
 import { rMultiple } from "./autopaper.ts"
 
 export interface TradeStats {
@@ -106,7 +106,7 @@ export function statsByTimeframe(trades: PaperTrade[]): GroupStats[] {
 }
 
 export function statsBySymbol(trades: PaperTrade[]): GroupStats[] {
-  return (["XAUUSD", "BTCUSD"] as SymbolId[]).map((symbol) => ({
+  return SYMBOLS.map((symbol) => ({
     key: symbol, label: symbol,
     stats: computeStats(trades.filter((t) => t.symbol === symbol)),
   }))

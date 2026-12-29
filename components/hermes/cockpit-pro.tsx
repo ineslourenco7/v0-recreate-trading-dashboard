@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, dayPnl,
   type Direction, type PaperTrade, type SymbolId,
 } from "@/lib/cockpit"
 import {
@@ -276,7 +276,7 @@ export function CockpitPro() {
         quality: main.quality,
       }]
       // Auto ligado (ou posições auto abertas p/ invalidação): scan simultâneo
-      // 1m/5m/15m × XAU/BTC, independente do TF principal do gráfico.
+      // 1m/5m/15m × XAU/BTC/US100/US30, independente do TF principal.
       if (autoRef.current.enabled || openAuto(tradesRef.current).length > 0) {
         try {
           const r2 = await fetch("/api/copilot/scan", { cache: "no-store" })
@@ -454,7 +454,7 @@ export function CockpitPro() {
           {report && <Gauge score={report.score} />}
           {report && <Donut value={report.confidence} label="confiança (concordância TFs, não prob. de ganho)" />}
           <div className="flex gap-1" role="group" aria-label="Símbolo">
-            {([ "XAUUSD", "BTCUSD"] as SymbolId[]).map((s) => (
+            {SYMBOLS.map((s) => (
               <button key={s} onClick={() => setSymbol(s)} aria-pressed={symbol === s}
                 className={`rounded-lg px-3 py-2 text-xs font-bold transition ${symbol === s ? "bg-cyan-400/15 ring-1 ring-cyan-400/50" : "text-muted-foreground hover:bg-secondary/60"}`}>{s}</button>
             ))}
@@ -514,7 +514,7 @@ export function CockpitPro() {
       {!report && section !== "Resultados" && <p className="p-6 text-sm text-muted-foreground">A obter velas 1m/5m/15m/30m/1h/4h/1d do feed gratuito…</p>}
 
       {section === "Resultados" && (
-        <ResultsPanel trades={trades} prices={{ XAUUSD: priceFor("XAUUSD"), BTCUSD: priceFor("BTCUSD") }} />
+        <ResultsPanel trades={trades} prices={Object.fromEntries(SYMBOLS.map((s) => [s, priceFor(s)]))} />
       )}
 
       {report && section === "Cockpit" && (
@@ -618,7 +618,9 @@ export function CockpitPro() {
           </div>
           <CandleChartPro candles={chartCandles} levels={chartLevels} toggles={toggles} plan={report.plan} />
           <p className="mt-1 text-[11.5px] text-muted-foreground">
-            {symbol === "XAUUSD" ? "Velas PAXGUSDT (proxy do ouro) — o preço spot Gold-API pode diferir do último fecho do proxy." : "Velas BTCUSDT Binance (proxy BTCUSD)."}
+            {symbol === "XAUUSD" ? "Velas PAXGUSDT (proxy do ouro) — o preço spot Gold-API pode diferir do último fecho do proxy."
+              : symbol === "BTCUSD" ? "Velas BTCUSDT Binance (proxy BTCUSD)."
+              : `Velas ${symbol === "US100" ? "^NDX Nasdaq-100" : "^DJI Dow Jones"} cash via Yahoo (proxy assinalado; só sessão NY 09:30–16:00 ET, volume intraday 0).`}
             {" "}Score {primaryTf} ★: <b className={tone(report.timeframes.find((t) => t.tf === primaryTf)?.score ?? 0)}>
               {signed(report.timeframes.find((t) => t.tf === primaryTf)?.score ?? 0)}</b> · trocar TF aqui recalcula também veredito e plano.
           </p>
@@ -750,22 +752,23 @@ export function CockpitPro() {
               {autoEnabled ? "Desligar auto-paper" : "Ligar auto-paper"}
             </button>
             <span className={`text-[12px] font-bold ${autoEnabled ? "text-emerald-300" : "text-muted-foreground"}`}>
-              {autoEnabled ? "A seguir XAUUSD + BTCUSD em 1m/5m/15m em simultâneo" : "Desligado — nada abre sozinho"}
+              {autoEnabled ? "A seguir XAUUSD + BTCUSD + US100 + US30 em 1m/5m/15m em simultâneo" : "Desligado — nada abre sozinho"}
             </span>
           </div>
           <p className="mt-2 text-[12.5px] text-muted-foreground">
-            Ligado, segue em simultâneo 1m/5m/15m em XAUUSD e BTCUSD (independente do TF principal do gráfico)
+            Ligado, segue em simultâneo 1m/5m/15m em XAUUSD, BTCUSD, US100 e US30 (independente do TF principal do gráfico;
+            índices só abrem na sessão cash NY seg–sex 09:30–16:00 ET, fora dela o índice cash está parado e não abre)
             e abre sozinho SÓ em transição fresca para BUY/SELL forte confirmada por fecho de vela do TF
             (sinal já contínuo não abre tarde — não perseguir), com |score| ≥ 55, confiança ≥ 65,
             maioria dos TFs alinhada, RSI fora de extremo (BUY &lt; 70, SELL &gt; 30), preço a ≤ 0,15R da entrada,
             plano/risco/checklist ok, calendário sem notícia, sessão/volatilidade ok
-            (ouro fora de sessão não abre; Ásia só 15m forte; volatilidade extrema nunca)
+            (ouro fora de sessão não abre; Ásia só 15m forte; índices fora da sessão cash NY não abrem; volatilidade extrema nunca)
             e qualidade do feed/proxy grau A/B — máx. 1 posição por símbolo+TF, nunca direções
             opostas no mesmo símbolo.
             Caps de exposição: risco agregado ≤ min(limite diário, 4× risco/trade) e por símbolo
             ≤ 2× risco/trade (conta também manuais; prioridade 15m → 5m → 1m) — se o cap restante
             for menor, o lote é reduzido em vez de duplicar exposição 1m+5m+15m ao tamanho inteiro.
-            Fills com spread/slippage simulados ({costModelLabel("XAUUSD")}; BTC idem com os seus valores) —
+            Fills com spread/slippage simulados por símbolo (ex. {symbol}: {costModelLabel(symbol)}) —
             custo &gt; 0,2R do stop bloqueia. Gestão: a +1R SL para breakeven e trailing a 1R do melhor
             preço; no TP1 fecha 50% e o resto vai protegido para o TP2. Fecha ainda por SL/TP,
             invalidação ou time-stop (48 velas do TF, máx. 7 dias), registando PnL/R no journal.
@@ -794,7 +797,7 @@ export function CockpitPro() {
             return (
               <p className="mt-2 text-[12.5px] text-muted-foreground">
                 Exposição aberta: <b className="text-foreground">{fmt(exp.aggregateRisk)} €</b> / cap agregado {fmt(exp.aggregateCap)} €
-                {" "}· XAUUSD {fmt(exp.bySymbol.XAUUSD)} € · BTCUSD {fmt(exp.bySymbol.BTCUSD)} € / cap por símbolo {fmt(exp.symbolCap)} €
+                {" "}· {SYMBOLS.map((s) => `${s} ${fmt(exp.bySymbol[s])} €`).join(" · ")} / cap por símbolo {fmt(exp.symbolCap)} €
                 {" "}· {exp.openCount} posição(ões) aberta(s) (auto+manual; SL em breakeven/trailing conta ≈0)
               </p>
             )
@@ -867,7 +870,8 @@ export function CockpitPro() {
               </div>
             </div>
             <p className="mt-2 text-[11.5px] text-muted-foreground">
-              Contrato assumido: XAUUSD 1 lote = 100 oz · BTCUSD 1 lote = 1 BTC — confirmar no broker antes de qualquer uso real.
+              Contrato assumido: XAUUSD 1 lote = 100 oz · BTCUSD 1 lote = 1 BTC · US100/US30 1 lote = 1 unidade do índice
+              (1 ponto = 1 $/lote) — confirmar na especificação do símbolo no broker antes de qualquer uso real (índices variam por broker).
               {report.plan && <> <button onClick={applyPlan} className="font-bold text-cyan-300 underline">Preencher SL/TP do plano {report.plan.direction}</button></>}
             </p>
             {risk?.blockReasons.map((r) => <p key={r} className="mt-1 text-[12.5px] font-semibold text-red-400">⛔ {r}</p>)}

@@ -1,4 +1,10 @@
-export type SymbolId = "BTCUSD" | "XAUUSD"
+export type SymbolId = "BTCUSD" | "XAUUSD" | "US100" | "US30"
+/** Ordem do cockpit/scan: XAU/BTC primeiro (auto já existente), depois índices. */
+export const SYMBOLS: SymbolId[] = ["XAUUSD", "BTCUSD", "US100", "US30"]
+export const isSymbolId = (s: string): s is SymbolId =>
+  (SYMBOLS as string[]).includes(s)
+/** Índices cash NY: feed/sessão próprios (ver lib/feed.ts, indicators.nyCashSessionAt). */
+export const isIndexSymbol = (s: SymbolId): boolean => s === "US100" || s === "US30"
 export type Verdict = "BUY" | "SELL" | "WAIT" | "BLOCKED"
 export type Direction = "BUY" | "SELL"
 
@@ -124,8 +130,15 @@ export function analyze(feed: FeedSnapshot, calendar: CalendarState): Analysis {
   }
 }
 
-/** Contract sizes: XAUUSD 1 lot = 100 oz; BTCUSD 1 lot = 1 BTC (confirmar no broker). */
-export const CONTRACT_SIZE: Record<SymbolId, number> = { XAUUSD: 100, BTCUSD: 1 }
+/**
+ * Contract sizes: XAUUSD 1 lot = 100 oz; BTCUSD 1 lot = 1 BTC;
+ * US100/US30 1 lot = 1 unidade do índice (1 ponto = 1 $/lote, convenção
+ * Hantec/MT5 medida para estes símbolos). Confirmar sempre na
+ * especificação do símbolo no broker — índices variam (1/5/10) por broker.
+ */
+export const CONTRACT_SIZE: Record<SymbolId, number> = {
+  XAUUSD: 100, BTCUSD: 1, US100: 1, US30: 1,
+}
 
 export interface RiskInput {
   symbol: SymbolId

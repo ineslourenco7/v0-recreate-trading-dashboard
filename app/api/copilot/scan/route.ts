@@ -1,16 +1,20 @@
 import { AUTO_TIMEFRAMES, TF_MINUTES } from "@/lib/autopaper"
-import type { SymbolId } from "@/lib/cockpit"
+import { SYMBOLS } from "@/lib/cockpit"
 import { fetchCalendar, fetchSignalInput } from "@/lib/feed"
 import { buildSignal, TIMEFRAMES, type SignalInput, type Timeframe } from "@/lib/signals"
 
 export const dynamic = "force-dynamic"
 
 /**
- * Scan do auto-paper: relatórios 1m/5m/15m para XAUUSD+BTCUSD numa só
- * chamada. As velas multi-TF são buscadas uma vez por símbolo e reutilizadas
- * nos 3 TFs (custo ≈ 2× analyze, não 6×). Ordem de prioridade de abertura:
- * TF maior primeiro (15m → 5m → 1m), para o teto de risco aberto favorecer
- * o sinal mais lento. Resposta leve: só o que o motor auto precisa.
+ * Scan do auto-paper: relatórios 1m/5m/15m para XAUUSD+BTCUSD+US100+US30
+ * numa só chamada. As velas multi-TF são buscadas uma vez por símbolo e
+ * reutilizadas nos 3 TFs (custo ≈ 4× analyze, não 12×; Yahoo com cache
+ * curta no servidor). Ordem de prioridade de abertura: TF maior primeiro
+ * (15m → 5m → 1m) e, dentro do TF, XAU/BTC antes dos índices, para o
+ * teto de risco aberto favorecer o sinal mais lento sem interromper o
+ * auto já existente. Resposta leve: só o que o motor auto precisa.
+ * US100/US30: sinal só com velas cash NY fechadas; fora da sessão o
+ * relatório vem BLOCKED/mock e o motor não abre.
  *
  * Confirmação por fecho de vela: score/veredito/confiança/confluência/RSI
  * são calculados SÓ com velas já fechadas (a vela em formação de cada TF é
@@ -34,7 +38,7 @@ function lastClosedAt(input: SignalInput, tf: Timeframe): number | null {
 }
 
 export async function GET() {
-  const symbols: SymbolId[] = ["XAUUSD", "BTCUSD"]
+  const symbols = SYMBOLS
   const [inputs, calendar] = await Promise.all([
     Promise.all(symbols.map((s) => fetchSignalInput(s))),
     fetchCalendar(),

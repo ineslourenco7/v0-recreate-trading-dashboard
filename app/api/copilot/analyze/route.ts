@@ -1,4 +1,4 @@
-import type { SymbolId } from "@/lib/cockpit"
+import { isSymbolId, SYMBOLS, type SymbolId } from "@/lib/cockpit"
 import { fetchCalendar, fetchSignalInput } from "@/lib/feed"
 import { buildSignal, TIMEFRAMES, type Timeframe } from "@/lib/signals"
 
@@ -10,8 +10,8 @@ export async function GET(req: Request) {
   const tf = (q.get("tf") ?? "15m") as Timeframe
   if (!TIMEFRAMES.includes(tf))
     return Response.json({ error: "tf deve ser 1m, 5m, 15m, 30m, 1h, 4h ou 1d" }, { status: 400 })
-  if (symbol !== "XAUUSD" && symbol !== "BTCUSD")
-    return Response.json({ error: "symbol deve ser XAUUSD ou BTCUSD" }, { status: 400 })
+  if (!isSymbolId(symbol))
+    return Response.json({ error: `symbol deve ser ${SYMBOLS.join(", ")}` }, { status: 400 })
   const [input, calendar] = await Promise.all([fetchSignalInput(symbol as SymbolId), fetchCalendar()])
   const report = buildSignal(input, calendar, tf)
   // Velas incluídas para o gráfico interativo (proxy assinalado em report.source)

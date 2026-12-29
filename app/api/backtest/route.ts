@@ -1,4 +1,4 @@
-import type { SymbolId } from "@/lib/cockpit"
+import { isSymbolId, SYMBOLS, type SymbolId } from "@/lib/cockpit"
 import { fetchBacktestCandles } from "@/lib/feed"
 import { backtest, TIMEFRAMES, type Timeframe } from "@/lib/signals"
 
@@ -10,8 +10,8 @@ export async function GET(req: Request) {
   const symbol = (q.get("symbol") ?? "XAUUSD").toUpperCase()
   const tf = (q.get("tf") ?? "15m") as Timeframe
   const threshold = Number(q.get("threshold") ?? 55)
-  if (symbol !== "XAUUSD" && symbol !== "BTCUSD")
-    return Response.json({ error: "symbol deve ser XAUUSD ou BTCUSD" }, { status: 400 })
+  if (!isSymbolId(symbol))
+    return Response.json({ error: `symbol deve ser ${SYMBOLS.join(", ")}` }, { status: 400 })
   if (!TIMEFRAMES.includes(tf))
     return Response.json({ error: "tf deve ser 1m, 5m, 15m, 30m, 1h, 4h ou 1d" }, { status: 400 })
   if (!Number.isFinite(threshold) || threshold < 32 || threshold > 80)
@@ -21,7 +21,10 @@ export async function GET(req: Request) {
     const result = backtest(candles, tf, threshold, { symbol: symbol as SymbolId, costs: true })
     return Response.json({
       symbol, tf, ...result,
-      source: symbol === "XAUUSD" ? "Binance PAXGUSDT (proxy do ouro)" : "Binance BTCUSDT (proxy BTCUSD)",
+      source: symbol === "XAUUSD" ? "Binance PAXGUSDT (proxy do ouro)"
+        : symbol === "BTCUSD" ? "Binance BTCUSDT (proxy BTCUSD)"
+        : symbol === "US100" ? "Yahoo Finance ^NDX Nasdaq-100 cash (proxy assinalado; só sessão NY)"
+        : "Yahoo Finance ^DJI Dow Jones cash (proxy assinalado; só sessão NY)",
       from: candles[0]?.t ?? null, to: candles.at(-1)?.t ?? null,
     })
   } catch (e) {

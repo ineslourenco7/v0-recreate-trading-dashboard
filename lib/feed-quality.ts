@@ -20,6 +20,10 @@ export const TF_MINUTES_Q: Record<string, number> = {
 export const MAX_PROXY_DIVERGENCE_PCT: Record<SymbolId, number> = {
   XAUUSD: 0.35, // PAXG pode divergir alguns $ do spot; >0.35% já é muito
   BTCUSD: 0.2,
+  // Índices: preço e velas da mesma fonte (Yahoo cash); divergência é
+  // movimento desde o fecho 15m — 0.35% já é movimento forte em 15m.
+  US100: 0.35,
+  US30: 0.35,
 }
 
 export interface FeedQualityInput {
@@ -29,6 +33,14 @@ export interface FeedQualityInput {
   /** Spread do proxy em bps (bookTicker Binance), null = desconhecido. */
   proxySpreadBps?: number | null
   nowMs?: number
+  /**
+   * Mercado de sessão (índices cash NY): fechado ⇒ gaps overnight/fim de
+   * semana e velas paradas no último fecho são esperados e NÃO penalizam
+   * (o veredito/auto bloqueiam por sessão). Aberto ⇒ atraso penaliza como
+   * nos outros símbolos (feriado/early-close cai aqui e bloqueia).
+   * Default true (XAU/BTC 24/7 ou quase).
+   */
+  marketOpen?: boolean
 }
 
 export function assessFeedQuality(input: FeedQualityInput): FeedQuality {
@@ -68,15 +80,20 @@ export function assessFeedQuality(input: FeedQualityInput): FeedQuality {
     }
     if (invalid > 0) penalize(Math.min(25, invalid * 5), `${invalid} vela(s) ${tf} com OHLC inválido/fora de ordem.`)
     if (dupes > 0) penalize(Math.min(10, dupes * 2), `${dupes} timestamp(s) duplicado(s) em ${tf}.`)
-    // Gaps são normais em fim de semana/feriado no ouro; penaliza pouco,
-    // mas muitos gaps = proxy com buracos.
-    if (gaps > 3) penalize(Math.min(10, gaps), `${gaps} gaps de velas em ${tf}.`)
+    // Gaps são normais em fim de semana/feriado no ouro e TODAS as noites
+    // nos índices cash (sessão 09:30–16:00 ET); penaliza pouco, mas
+    // muitos gaps num feed 24/7 = proxy com buracos.
+    const sessionBound = input.marketOpen !== undefined
+    if (!sessionBound && gaps > 3) penalize(Math.min(10, gaps), `${gaps} gaps de velas em ${tf}.`)
     const lastCloseAt = cs.at(-1)!.t + tfMs
     const staleMin = (nowMs - lastCloseAt) / 60_000
     // TFs do auto (1/5/15m) têm de estar frescos; TF maior pode estar a meio.
     if (["1m", "5m", "15m"].includes(tf)) {
       worstStaleMin = Math.max(worstStaleMin ?? 0, staleMin)
-      if (staleMin > TF_MINUTES_Q[tf] * 2 + 2)
+      // Mercado de sessão fechado: velas paradas são o esperado (sem
+      // penalização; sessão bloqueia no veredito/auto). Aberto e atrasado
+      // = feed partido/feriado ⇒ penaliza e bloqueia aberturas.
+      if (input.marketOpen !== false && staleMin > TF_MINUTES_Q[tf] * 2 + 2)
         penalize(30, `Velas ${tf} atrasadas ${Math.round(staleMin)} min.`)
     }
   }
@@ -96,10 +113,12 @@ export function assessFeedQuality(input: FeedQualityInput): FeedQuality {
     penalize(12, `Divergência spot↔proxy ${divergencePct.toFixed(3)}% (limite ${maxDiv}%).`)
 
   const spreadBps = input.proxySpreadBps ?? null
-  if (spreadBps == null) penalize(5, "Spread do proxy desconhecido (bookTicker indisponível).")
+  if (spreadBps == null) penalize(5, "Spread do proxy desconhecido (sem bid/ask na fonte gratuita).")
   else if (spreadBps > 25) penalize(20, `Spread do proxy largo: ${spreadBps.toFixed(1)} bps.`)
   else if (spreadBps > 10) penalize(8, `Spread do proxy ${spreadBps.toFixed(1)} bps.`)
 
+  if (input.marketOpen === false)
+    issues.push("Mercado cash NY fechado — velas paradas no último fecho (esperado; não operar).")
   score = Math.max(0, Math.min(100, score))
   const grade = score >= 85 ? "A" : score >= 65 ? "B" : score >= 40 ? "C" : "blocked"
   return {

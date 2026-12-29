@@ -174,6 +174,14 @@ export interface SignalInput {
   correlations?: { label: string; a: Candle[]; b: Candle[]; note: string }[]
   quality?: FeedQuality | null
   now?: Date
+  /**
+   * Mercado de sessão (US100/US30 cash NY): false ⇒ veredito BLOCKED
+   * (índice parado no último fecho não é preço operável), mesmo com
+   * score forte. Undefined = 24/7 (BTC) ou quase (ouro, filtro próprio).
+   */
+  marketOpen?: boolean
+  /** Sessão a mostrar (índices: cash NY com DST); default sessionAt UTC. */
+  session?: { name: SessionName; note: string }
 }
 
 export const BUY_THRESHOLD = 32
@@ -220,6 +228,9 @@ export function buildSignal(input: SignalInput, calendar: CalendarState, primary
   if (input.mock || input.price == null || tfs.length < 3) {
     verdict = "BLOCKED"
     reasons.unshift(input.mock ? "Sem feed real — veredito bloqueado, dados mock não operam." : `Timeframes insuficientes para confluência (mínimo 3; TF principal ${primaryTf} ${hasPrimary ? "presente" : "em falta"}).`)
+  } else if (input.marketOpen === false) {
+    verdict = "BLOCKED"
+    reasons.unshift("Fora da sessão cash de Nova Iorque (seg–sex 09:30–16:00 ET) — índice parado no último fecho, sem BUY/SELL nem abertura paper.")
   } else if (quality?.grade === "blocked") {
     verdict = "BLOCKED"
     reasons.unshift(`Qualidade do feed/proxy bloqueada (${quality.score}/100): ${quality.issues[0] ?? "dados não fiáveis"} — não operar.`)
@@ -251,7 +262,7 @@ export function buildSignal(input: SignalInput, calendar: CalendarState, primary
     ? buildPlan(verdict, input.price, tf15.atr, planLevels, tf15.structureDetail, tf15.tf) : null
   if (plan && plan.riskReward1 < 1.5) warnings.push(`R:R do TP1 é ${plan.riskReward1} (<1.5) — plano fraco; a checklist de risco bloqueia.`)
 
-  const session = sessionAt(input.now)
+  const session = input.session ?? sessionAt(input.now)
   return {
     symbol: input.symbol, primaryTf, verdict, score, confidence,
     confluence: { aligned, total: tfs.length, label: `${aligned}/${tfs.length} TFs alinhados` },

@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo, useState } from "react"
-import type { PaperTrade, SymbolId } from "@/lib/cockpit"
+import { SYMBOLS, type PaperTrade, type SymbolId } from "@/lib/cockpit"
 import { closeReasonLabel, openPnl, rMultiple } from "@/lib/autopaper"
 import {
   calibrationByScore, calibrationSummary, computeStats, equityCurve,
@@ -146,7 +146,7 @@ export function ResultsPanel({ trades, prices }: {
           <label className="text-[12px] text-muted-foreground">Símbolo{" "}
             <select aria-label="Filtrar símbolo" className={select} value={filter.symbol}
               onChange={(e) => setFilter({ ...filter, symbol: e.target.value })}>
-              <option value="all">Todos</option><option value="XAUUSD">XAUUSD</option><option value="BTCUSD">BTCUSD</option>
+              <option value="all">Todos</option>{SYMBOLS.map((s) => <option key={s} value={s}>{s}</option>)}
             </select></label>
           <label className="text-[12px] text-muted-foreground">Estado (tabela){" "}
             <select aria-label="Filtrar estado" className={select} value={filter.state}
