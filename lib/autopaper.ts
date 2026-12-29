@@ -3,6 +3,20 @@
  * Sem MT5 real, sem execução — só registo paper ao preço do feed gratuito.
  *
  * Regras (todas verificadas aqui, funções puras e testadas):
+ * - Entradas apertadas (pedido da utilizadora: «entrar só quando o sinal
+ *   der SELL ou BUY»): abre SÓ em transição fresca para BUY/SELL forte,
+ *   confirmada por fecho de vela do TF — o veredito registado na vela
+ *   fechada anterior desse símbolo+TF não era esse BUY/SELL (era
+ *   WAIT/BLOCKED/oposto) e na vela fechada atual passou a ser. Sinal
+ *   contínuo já em BUY/SELL nunca abre tarde (não perseguir). Sem registo
+ *   anterior (primeira vez, página reaberta com intervalo >1 vela) só se
+ *   regista a base; não abre. A tentativa é única por vela fechada: se um
+ *   gate falhar nessa vela, não se tenta outra vez dentro da mesma vela.
+ * - Gates de força, todos obrigatórios: |score| ≥ 55, confiança ≥ 65,
+ *   maioria estrita dos TFs alinhada com a direção, RSI do TF fora de
+ *   extremo (BUY bloqueado com RSI ≥ 70, SELL com RSI ≤ 30), preço atual
+ *   a ≤ 0.15R da entrada planeada. WAIT/BLOCKED/neutro e score
+ *   fraco/moderado nunca abrem.
  * - Abre só com toggle ligado, veredito BUY/SELL com plano, feed real
  *   (mock NUNCA abre), calendário disponível e fora de janela de notícia,
  *   checklist pré-trade completa e risco válido (lote, R:R ≥ 1.5).
@@ -36,6 +50,14 @@ export const AUTO_TIMEFRAMES: Timeframe[] = ["1m", "5m", "15m"]
 export const MAX_OPEN_AUTO = 6
 /** Score que, invertido, invalida a leitura de entrada (limiar do veredito). */
 export const INVALIDATION_SCORE = 32
+/** Gates de entrada apertados: força mínima para o auto abrir. */
+export const AUTO_MIN_SCORE = 55
+export const AUTO_MIN_CONFIDENCE = 65
+/** Distância máxima preço↔entrada planeada, em R. Acima disto é perseguir. */
+export const AUTO_MAX_ENTRY_DISTANCE_R = 0.15
+/** RSI extremo bloqueia entrada na direção do extremo. */
+export const AUTO_RSI_BUY_MAX = 70
+export const AUTO_RSI_SELL_MIN = 30
 
 export function timeStopMinutes(tf: string): number {
   const bar = TF_MINUTES[tf as Timeframe] ?? 15
@@ -52,12 +74,41 @@ export interface AutoReport {
   primaryTf: Timeframe
   verdict: Verdict
   score: number
+  /** Confiança 0–100 (concordância entre TFs, não probabilidade de ganho). */
+  confidence: number
+  /** TFs alinhados com a direção do score / total avaliado. */
+  confluence: { aligned: number; total: number }
+  /** RSI do TF principal (vela fechada). Null = desconhecido ⇒ não abre. */
+  rsi: number | null
+  /**
+   * Fecho (epoch ms) da última vela fechada do TF principal usada no sinal.
+   * O scan calcula score/veredito/confiança/RSI excluindo a vela em
+   * formação de todos os TFs; sem isto (ex.: relatório principal intra-vela)
+   * o auto nunca abre — só gere fechos de posições abertas.
+   */
+  closedCandleAt: number | null
+  signalOnClosedCandle: boolean
   mock: boolean
   price: number | null
   calendar: CalendarState
   plan: TradePlan | null
   updatedAt: string
 }
+
+/**
+ * Último veredito registado por símbolo+TF, na última vela fechada
+ * verificada. Persistido em localStorage pela UI; é a base da deteção de
+ * transição fresca. Sem registo (ou com intervalo >1 vela) não há
+ * transição demonstrável ⇒ não abre, só regista a base.
+ */
+export interface AutoSignalState {
+  verdict: Verdict
+  score: number
+  closedCandleAt: number
+  at: string
+}
+export type AutoSignalStates = Record<string, AutoSignalState>
+export const signalKey = (symbol: SymbolId, tf: Timeframe) => `${symbol}:${tf}`
 
 export interface AutoRiskSettings {
   balance: number
@@ -118,14 +169,50 @@ export function evaluateAutoOpen(args: {
   trades: PaperTrade[]
   now: Date
   id: string
+  /** Veredito registado na vela fechada anterior deste símbolo+TF. */
+  previousSignal?: AutoSignalState | null
 }): OpenDecision {
   const { report, settings, trades, now } = args
   const reasons: string[] = []
+  const signed = (n: number) => `${n > 0 ? "+" : ""}${n}`
   if (!args.enabled) reasons.push("Auto-paper desligado.")
   if (report.mock || report.price == null)
     reasons.push("Sem feed real (mock) — auto nunca abre com mock.")
-  if (report.verdict !== "BUY" && report.verdict !== "SELL")
-    reasons.push(`Veredito ${report.verdict} — auto só abre em BUY/SELL.`)
+  if (report.verdict !== "BUY" && report.verdict !== "SELL") {
+    // WAIT/BLOCKED/neutro nunca abre; o motivo diz o que falta em força.
+    reasons.push(Math.abs(report.score) < AUTO_MIN_SCORE
+      ? `À espera: score ${signed(report.score)} (precisa |score| ≥ ${AUTO_MIN_SCORE} e veredito BUY/SELL).`
+      : `Veredito ${report.verdict} — auto só abre em BUY/SELL.`)
+  } else {
+    if (Math.abs(report.score) < AUTO_MIN_SCORE)
+      reasons.push(`À espera: score ${signed(report.score)} < ${AUTO_MIN_SCORE} em força — sinal fraco/moderado não abre.`)
+    if (!(report.confidence >= AUTO_MIN_CONFIDENCE))
+      reasons.push(`À espera: confiança ${report.confidence} < ${AUTO_MIN_CONFIDENCE}.`)
+    const { aligned, total } = report.confluence
+    if (!(total > 0) || aligned * 2 <= total)
+      reasons.push(`À espera: só ${aligned}/${total} TFs alinhados — precisa maioria com a direção.`)
+    if (report.rsi == null)
+      reasons.push(`À espera: RSI ${report.primaryTf} desconhecido — sem abrir às cegas.`)
+    else if (report.verdict === "BUY" && report.rsi >= AUTO_RSI_BUY_MAX)
+      reasons.push(`À espera: RSI ${report.primaryTf} ${report.rsi.toFixed(0)} ≥ ${AUTO_RSI_BUY_MAX} (extremo) — BUY bloqueado.`)
+    else if (report.verdict === "SELL" && report.rsi <= AUTO_RSI_SELL_MIN)
+      reasons.push(`À espera: RSI ${report.primaryTf} ${report.rsi.toFixed(0)} ≤ ${AUTO_RSI_SELL_MIN} (extremo) — SELL bloqueado.`)
+    // Transição fresca confirmada por fecho de vela do TF.
+    const tfMs = TF_MINUTES[report.primaryTf] * 60_000
+    const prev = args.previousSignal ?? null
+    if (!report.signalOnClosedCandle || report.closedCandleAt == null)
+      reasons.push(`À espera de fecho de vela ${report.primaryTf} — sinal intra-vela não abre.`)
+    else if (report.closedCandleAt > now.getTime() || now.getTime() - report.closedCandleAt > tfMs + 3 * 60_000)
+      reasons.push(`Vela ${report.primaryTf} fechada antiga — esperar fecho fresco, não abrir tarde.`)
+    else if (!prev)
+      reasons.push("Sem transição fresca: sem registo da vela anterior — a registar base, não abrir tarde.")
+    else if (prev.closedCandleAt >= report.closedCandleAt)
+      reasons.push(`Sem vela ${report.primaryTf} nova fechada desde a última verificação — tentativa é única por vela.`)
+    else if (report.closedCandleAt - prev.closedCandleAt !== tfMs)
+      reasons.push("Sem transição fresca: intervalo sem registo (>1 vela) — nova base, não perseguir.")
+    else if (prev.verdict === report.verdict)
+      reasons.push(`Sem transição fresca: já estava ${report.verdict} na vela anterior — não perseguir.`)
+  }
   if (!report.plan || report.plan.direction !== report.verdict)
     reasons.push("Sem plano entrada/SL/TP coerente com o veredito.")
   if (!report.calendar.available)
@@ -144,8 +231,9 @@ export function evaluateAutoOpen(args: {
   const dir: Direction = plan.direction
   const riskDist = Math.abs(plan.entry - plan.stopLoss)
   if (!(riskDist > 0)) return { trade: null, reasons: ["Plano com SL igual à entrada."] }
-  if (Math.abs(price - plan.entry) > 0.25 * riskDist)
-    return { trade: null, reasons: ["Preço afastou-se do plano (>0.25R) — esperar plano novo."] }
+  const distanceR = Math.abs(price - plan.entry) / riskDist
+  if (distanceR > AUTO_MAX_ENTRY_DISTANCE_R)
+    return { trade: null, reasons: [`Preço a ${distanceR.toFixed(2)}R da entrada — não perseguir (máx. ${AUTO_MAX_ENTRY_DISTANCE_R}R).`] }
   const slOk = dir === "BUY" ? plan.stopLoss < price : plan.stopLoss > price
   const tpOk = dir === "BUY" ? plan.takeProfit1 > price : plan.takeProfit1 < price
   if (!slOk || !tpOk) return { trade: null, reasons: ["SL/TP do plano do lado errado do preço atual."] }
@@ -280,6 +368,15 @@ export function runAutoCloses(
  * (invalidação só no TF do relatório; SL/TP/time-stop por preço do símbolo),
  * depois tenta abrir por relatório. Fecho e reabertura no mesmo ciclo no
  * mesmo símbolo+TF são impedidos pelo cooldown.
+ *
+ * Estado de sinal: cada relatório com vela fechada nova atualiza o registo
+ * desse símbolo+TF (veredito/score/vela) DEPOIS de avaliado — a transição
+ * é contra a vela anterior e consome-se nessa verificação, abra ou não
+ * (gate falhado não se repete dentro da mesma vela nem na seguinte se o
+ * sinal continuar igual). Relatórios intra-vela/sem vela fechada não
+ * atualizam o registo. A UI persiste `signalStates` em localStorage.
+ * `blockReasons` traz, com o auto ligado, o motivo de espera/skip de cada
+ * símbolo+TF (primeiro gate que falhou), para a UI mostrar sem encher.
  */
 export function runAutoCycle(args: {
   enabled: boolean
@@ -289,14 +386,21 @@ export function runAutoCycle(args: {
   trades: PaperTrade[]
   now: Date
   newId: () => string
-}): { trades: PaperTrade[]; events: AutoEvent[]; blockReasons: string[] } {
+  signalStates?: AutoSignalStates
+}): {
+  trades: PaperTrade[]; events: AutoEvent[]; blockReasons: string[]
+  signalStates: AutoSignalStates
+} {
   // Invalidação exige score do TF da posição: sem relatório desse TF, tick sem score.
   let { trades, events } = runAutoClosesWithTf(args.trades, args.reports, args.now)
   const blockReasons: string[] = []
+  const signalStates: AutoSignalStates = { ...(args.signalStates ?? {}) }
   for (const report of args.reports) {
+    const key = signalKey(report.symbol, report.primaryTf)
     const decision = evaluateAutoOpen({
       enabled: args.enabled, report, checklistOk: args.checklistOk,
       settings: args.settings, trades, now: args.now, id: args.newId(),
+      previousSignal: signalStates[key] ?? null,
     })
     if (decision.trade) {
       trades = [decision.trade, ...trades]
@@ -304,13 +408,25 @@ export function runAutoCycle(args: {
         at: args.now.toISOString(), kind: "opened",
         text: `Abriu ${decision.trade.direction} ${decision.trade.symbol} ${decision.trade.timeframe} `
           + `${decision.trade.lot} @ ${decision.trade.entry} · SL ${decision.trade.stopLoss} · TP ${decision.trade.takeProfit} `
-          + `· risco ${decision.trade.riskAmount?.toFixed(2)} € (paper, score ${report.score})`,
+          + `· risco ${decision.trade.riskAmount?.toFixed(2)} € (paper, transição fresca score ${report.score}, confiança ${report.confidence})`,
       }]
-    } else if (args.enabled && (report.verdict === "BUY" || report.verdict === "SELL")) {
-      blockReasons.push(`${report.symbol} ${report.primaryTf}: ${decision.reasons.join(" ")}`)
+    } else if (args.enabled) {
+      const slotOpen = trades.some((t) => isOpen(t) && t.symbol === report.symbol
+        && (t.timeframe === report.primaryTf || !t.timeframe))
+      blockReasons.push(slotOpen
+        ? `${report.symbol} ${report.primaryTf}: posição aberta — a gerir SL/TP/invalidação, sem nova entrada.`
+        : `${report.symbol} ${report.primaryTf}: ${decision.reasons[0] ?? "À espera de sinal."}`)
+    }
+    // Regista a base desta vela fechada (só avança, nunca recua).
+    if (report.signalOnClosedCandle && report.closedCandleAt != null
+      && (!signalStates[key] || report.closedCandleAt > signalStates[key].closedCandleAt)) {
+      signalStates[key] = {
+        verdict: report.verdict, score: report.score,
+        closedCandleAt: report.closedCandleAt, at: args.now.toISOString(),
+      }
     }
   }
-  return { trades, events, blockReasons }
+  return { trades, events, blockReasons, signalStates }
 }
 
 function runAutoClosesWithTf(

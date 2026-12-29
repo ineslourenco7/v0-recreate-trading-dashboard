@@ -7,7 +7,7 @@ import {
 } from "@/lib/cockpit"
 import {
   closeReasonLabel, closeTrade, dailyLimitHit, lossPause, openAuto, rMultiple,
-  runAutoCloses, runAutoCycle, timeStopMinutes, type AutoEvent, type AutoReport,
+  runAutoCloses, runAutoCycle, timeStopMinutes, type AutoEvent, type AutoReport, type AutoSignalStates,
 } from "@/lib/autopaper"
 import { ResultsPanel } from "./results-panel"
 import type { BacktestResult, SignalReport, Timeframe } from "@/lib/signals"
@@ -164,9 +164,12 @@ export function CockpitPro() {
   const [autoEnabled, setAutoEnabled] = useState(false)
   const [autoEvents, setAutoEvents] = useState<AutoEvent[]>([])
   const [autoBlock, setAutoBlock] = useState<string[]>([])
+  // Último veredito por símbolo+TF na vela fechada anterior (transição fresca).
+  const [signalStates, setSignalStates] = useState<AutoSignalStates>({})
   const [prices, setPrices] = useState<Partial<Record<SymbolId, number>>>({})
   const [hydrated, setHydrated] = useState(false)
   const tradesRef = useRef<PaperTrade[]>([])
+  const signalStatesRef = useRef<AutoSignalStates>({})
   const hydratedRef = useRef(false)
   const autoRef = useRef({ enabled: false, checklistOk: false, balance: 10000, riskPct: 1, dailyLimitPct: 3 })
   useEffect(() => { tradesRef.current = trades }, [trades])
@@ -191,6 +194,10 @@ export function CockpitPro() {
           if (saved.riskPct) setRiskPct(String(saved.riskPct))
           if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
           if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
+          if (saved.signalStates && typeof saved.signalStates === "object") {
+            signalStatesRef.current = saved.signalStates
+            setSignalStates(saved.signalStates)
+          }
         }
       } catch { /* estado auto ilegível: começa desligado */ }
       hydratedRef.current = true
@@ -205,14 +212,22 @@ export function CockpitPro() {
     if (!hydrated) return
     localStorage.setItem(AUTO_STORE, JSON.stringify({
       enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
+      signalStates,
     }))
-  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, hydrated])
+  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, hydrated])
 
-  const applyAuto = useCallback((result: { trades: PaperTrade[]; events: AutoEvent[]; blockReasons?: string[] }) => {
+  const applyAuto = useCallback((result: {
+    trades: PaperTrade[]; events: AutoEvent[]; blockReasons?: string[]
+    signalStates?: AutoSignalStates
+  }) => {
     tradesRef.current = result.trades
     setTrades(result.trades)
     if (result.events.length) setAutoEvents((ev) => [...result.events].reverse().concat(ev).slice(0, 30))
     if (result.blockReasons) setAutoBlock(result.blockReasons)
+    if (result.signalStates) {
+      signalStatesRef.current = result.signalStates
+      setSignalStates(result.signalStates)
+    }
   }, [])
 
   const refresh = useCallback(async () => {
@@ -221,7 +236,17 @@ export function CockpitPro() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const main: Report = await res.json()
       setReport(main); setError(null)
-      let reports: AutoReport[] = [main]
+      // Relatório principal é intra-vela: serve para gerir fechos, nunca abre.
+      // Aberturas só vêm do scan (sinal só com velas fechadas).
+      let reports: AutoReport[] = [{
+        symbol: main.symbol, primaryTf: main.primaryTf, verdict: main.verdict,
+        score: main.score, confidence: main.confidence,
+        confluence: { aligned: main.confluence.aligned, total: main.confluence.total },
+        rsi: main.timeframes.find((t) => t.tf === main.primaryTf)?.rsi ?? null,
+        closedCandleAt: null, signalOnClosedCandle: false,
+        mock: main.mock, price: main.price, calendar: main.calendar,
+        plan: main.plan, updatedAt: main.updatedAt,
+      }]
       // Auto ligado (ou posições auto abertas p/ invalidação): scan simultâneo
       // 1m/5m/15m × XAU/BTC, independente do TF principal do gráfico.
       if (autoRef.current.enabled || openAuto(tradesRef.current).length > 0) {
@@ -244,6 +269,7 @@ export function CockpitPro() {
         enabled: a.enabled, reports, checklistOk: a.checklistOk,
         settings: { balance: a.balance, riskPct: a.riskPct, dailyLimitPct: a.dailyLimitPct },
         trades: tradesRef.current, now: new Date(), newId: () => crypto.randomUUID(),
+        signalStates: signalStatesRef.current,
       }))
     } catch (e) { setError(e instanceof Error ? e.message : "erro de rede") }
   }, [symbol, primaryTf, applyAuto])
@@ -632,8 +658,10 @@ export function CockpitPro() {
           </div>
           <p className="mt-2 text-[12.5px] text-muted-foreground">
             Ligado, segue em simultâneo 1m/5m/15m em XAUUSD e BTCUSD (independente do TF principal do gráfico)
-            e abre sozinho só em veredito BUY/SELL válido com plano, risco e checklist ok e calendário
-            sem notícia — máx. 1 posição por símbolo+TF (até 6; TFs diferentes podem estar em direções opostas).
+            e abre sozinho SÓ em transição fresca para BUY/SELL forte confirmada por fecho de vela do TF
+            (sinal já contínuo não abre tarde — não perseguir), com |score| ≥ 55, confiança ≥ 65,
+            maioria dos TFs alinhada, RSI fora de extremo (BUY &lt; 70, SELL &gt; 30), preço a ≤ 0,15R da entrada,
+            plano/risco/checklist ok e calendário sem notícia — máx. 1 posição por símbolo+TF (até 6).
             O risco aberto total nunca passa o limite diário: com risco {riskPct}%/trade e limite {dailyLimit}%/dia
             cabem ~{Math.max(0, Math.min(6, Math.floor(num(dailyLimit, 3) / Math.max(0.01, num(riskPct, 1)))))} posições simultâneas por esse teto (prioridade 15m → 5m → 1m).
             Acompanha o preço do feed (~15s) e fecha por SL/TP, invalidação do sinal ou time-stop
@@ -648,10 +676,14 @@ export function CockpitPro() {
             )}
             {pausedNow && <p className="font-semibold text-red-400">⛔ Pausa após 2 losses consecutivos — novas aberturas só no dia seguinte.</p>}
             {limitHitNow && <p className="font-semibold text-red-400">⛔ Limite diário de perda atingido (hoje {fmt(dayPnl(trades))} €) — parar hoje.</p>}
-            {autoEnabled && checks.every(Boolean) && !pausedNow && !limitHitNow && autoBlock.length === 0 && (
-              <p className="text-muted-foreground">À espera de veredito BUY/SELL válido em 1m/5m/15m (atual {symbol} {primaryTf} ★: {report.verdict}, score {signed(report.score)}).</p>
+            {autoEnabled && autoBlock.length === 0 && (
+              <p className="text-muted-foreground">À espera de transição fresca BUY/SELL em fecho de vela 1m/5m/15m…</p>
             )}
-            {autoBlock.map((b) => <p key={b} className="font-semibold text-amber-300">⚠ {b}</p>)}
+            {autoEnabled && autoBlock.length > 0 && (
+              <ul className="space-y-0.5">
+                {autoBlock.map((b) => <li key={b} className="text-amber-300">⏳ {b}</li>)}
+              </ul>
+            )}
           </div>
           {openAuto(trades).length > 0 && (
             <div className="mt-2 space-y-1.5">
@@ -677,7 +709,8 @@ export function CockpitPro() {
             </ul>
           )}
           <p className="mt-2 text-[11.5px] text-muted-foreground">
-            Estado guardado neste browser (localStorage): toggle, saldo/risco/limite, trades, journal e eventos.
+            Estado guardado neste browser (localStorage): toggle, saldo/risco/limite, trades, journal, eventos
+            e último veredito por símbolo+TF (para detetar transição fresca; sem registo anterior não abre).
             O auto só corre com esta página aberta; movimentos entre polls (~15–30s) podem não ser apanhados
             e não há spread/slippage simulados. Outro browser/dispositivo tem estado separado.
           </p>

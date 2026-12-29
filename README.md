@@ -28,8 +28,16 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   trades simulados automaticamente em XAUUSD+BTCUSD nos TFs 1m/5m/15m em
   simultâneo (`/api/copilot/scan`, velas reutilizadas por símbolo),
   independente do TF principal do gráfico.
-  Abre só em BUY/SELL válido com plano, risco (lote/R:R ≥1.5), checklist
-  completa e calendário ok; máx. 1 posição por símbolo+TF (até 6, risco
+  Entradas apertadas: abre SÓ em transição fresca para BUY/SELL forte
+  confirmada por fecho de vela do TF (scan calcula o sinal só com velas
+  fechadas, excluindo a em formação; veredito da vela anterior registado
+  por símbolo+TF em localStorage — sinal contínuo já em BUY/SELL nunca
+  abre tarde, sem registo anterior só regista a base, tentativa única por
+  vela fechada), com |score| ≥55, confiança ≥65, maioria estrita dos TFs
+  alinhada, RSI do TF fora de extremo (BUY <70, SELL >30), preço a ≤0.15R
+  da entrada planeada, plano, risco (lote/R:R ≥1.5), checklist completa e
+  calendário ok. WAIT/BLOCKED/score fraco nunca abre; a UI mostra o motivo
+  de espera/skip por símbolo+TF. Máx. 1 posição por símbolo+TF (até 6, risco
   aberto total ≤ limite diário com prioridade 15m→5m→1m, cooldown de
   1 vela após fecho no mesmo símbolo+TF). Acompanha o preço do feed (~15s, `/api/price`) e fecha por
   SL (preço observado), TP (ao nível), invalidação (score inverte além de
@@ -37,7 +45,7 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   motivo no journal/CSV. Pausa após 2 losses seguidos e no limite diário
   (retoma no dia seguinte). Mock nunca abre nem fecha. Desligar trava
   aberturas; fechos de gestão continuam. Estado (toggle, saldo/risco,
-  trades, eventos) em localStorage — só corre com a página aberta, sem
+  trades, eventos, último veredito por símbolo+TF) em localStorage — só corre com a página aberta, sem
   spread/slippage; checklist é por sessão. Motor puro em `lib/autopaper.ts`.
 - **Resultados** (secção própria): curva acumulada PnL €/R, barras por
   trade, winrate/profit factor/drawdown/R médio no total e por TF

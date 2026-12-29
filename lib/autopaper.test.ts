@@ -2,8 +2,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   cooldownMinutes, evaluateAutoClose, evaluateAutoOpen, lossPause, rMultiple,
-  runAutoCloses, runAutoCycle, timeStopMinutes,
-  type AutoReport, type AutoRiskSettings,
+  runAutoCloses, runAutoCycle, signalKey, timeStopMinutes, TF_MINUTES,
+  type AutoReport, type AutoRiskSettings, type AutoSignalState, type AutoSignalStates,
 } from "./autopaper.ts"
 import type { CalendarState, PaperTrade } from "./cockpit.ts"
 
@@ -11,8 +11,12 @@ const calOk: CalendarState = { available: true, blocked: false, nextEvent: null,
 const now = new Date("2026-12-29T10:00:00Z")
 const settings: AutoRiskSettings = { balance: 10000, riskPct: 1, dailyLimitPct: 3 }
 
+// Relatório forte em transição fresca: score 62, confiança 80, 5/7 TFs,
+// RSI 58, sinal da vela 15m fechada às 10:00 (anterior: WAIT às 09:45).
 const report = (over: Partial<AutoReport> = {}): AutoReport => ({
-  symbol: "XAUUSD", primaryTf: "15m", verdict: "BUY", score: 48, mock: false,
+  symbol: "XAUUSD", primaryTf: "15m", verdict: "BUY", score: 62, mock: false,
+  confidence: 80, confluence: { aligned: 5, total: 7 }, rsi: 58,
+  closedCandleAt: now.getTime(), signalOnClosedCandle: true,
   price: 3600, calendar: calOk, updatedAt: now.toISOString(),
   plan: {
     direction: "BUY", entry: 3600, stopLoss: 3590, takeProfit1: 3618, takeProfit2: 3625,
@@ -20,9 +24,16 @@ const report = (over: Partial<AutoReport> = {}): AutoReport => ({
   },
   ...over,
 })
+const prevWait = (tf: AutoReport["primaryTf"] = "15m", at = now): AutoSignalState => ({
+  verdict: "WAIT", score: 10,
+  closedCandleAt: at.getTime() - TF_MINUTES[tf] * 60_000,
+  at: at.toISOString(),
+})
+const baselines = (reports: AutoReport[]): AutoSignalStates =>
+  Object.fromEntries(reports.map((r) => [signalKey(r.symbol, r.primaryTf), prevWait(r.primaryTf)]))
 const openArgs = (over: Partial<Parameters<typeof evaluateAutoOpen>[0]> = {}) => ({
   enabled: true, report: report(), checklistOk: true, settings,
-  trades: [] as PaperTrade[], now, id: "t1", ...over,
+  trades: [] as PaperTrade[], now, id: "t1", previousSignal: prevWait(), ...over,
 })
 const trade = (over: Partial<PaperTrade> = {}): PaperTrade => ({
   id: "x", symbol: "XAUUSD", direction: "BUY", lot: 0.1, entry: 3600, stopLoss: 3590,
@@ -95,7 +106,8 @@ test("pausa após 2 losses hoje; retoma no dia seguinte", () => {
   const tomorrow = new Date("2026-12-30T10:00:00Z")
   assert.equal(lossPause(losses, tomorrow), false)
   assert.ok(evaluateAutoOpen(openArgs({
-    trades: losses, now: tomorrow, report: report({ updatedAt: tomorrow.toISOString() }),
+    trades: losses, now: tomorrow, previousSignal: prevWait("15m", tomorrow),
+    report: report({ updatedAt: tomorrow.toISOString(), closedCandleAt: tomorrow.getTime() }),
   })).trade)
   // Um win pelo meio quebra a sequência
   const withWin = [closedLoss("a", "2026-12-29T08:00:00Z"),
@@ -168,7 +180,7 @@ test("ciclo: fecha SL, regista PnL/R/journal e não reabre no mesmo ciclo", () =
 
 test("ciclo: abre nos dois símbolos, respeita pausa/limite após fechos", () => {
   const btc = report({
-    symbol: "BTCUSD", price: 100000, score: -50, verdict: "SELL",
+    symbol: "BTCUSD", price: 100000, score: -62, verdict: "SELL", rsi: 42,
     plan: {
       direction: "SELL", entry: 100000, stopLoss: 100500, takeProfit1: 99100, takeProfit2: 98750,
       riskReward1: 1.8, riskReward2: 2.5, invalidation: "x", basis: "test",
@@ -177,6 +189,7 @@ test("ciclo: abre nos dois símbolos, respeita pausa/limite após fechos", () =>
   const r = runAutoCycle({
     enabled: true, reports: [report(), btc], checklistOk: true, settings,
     trades: [], now, newId: (() => { let i = 0; return () => `n${++i}` })(),
+    signalStates: baselines([report(), btc]),
   })
   assert.equal(r.trades.filter((t) => !t.closedAt).length, 2)
   assert.equal(r.events.filter((e) => e.kind === "opened").length, 2)
@@ -196,7 +209,7 @@ test("segue 1m/5m/15m × XAU/BTC em simultâneo: até 6 posições, 1 por slot",
       reports.push(symbol === "XAUUSD"
         ? report({ primaryTf: tf })
         : report({
-          symbol, primaryTf: tf, price: 100000, score: 50,
+          symbol, primaryTf: tf, price: 100000, score: 62,
           plan: {
             direction: "BUY", entry: 100000, stopLoss: 99500, takeProfit1: 100900, takeProfit2: 101250,
             riskReward1: 1.8, riskReward2: 2.5, invalidation: "x", basis: "test",
@@ -209,7 +222,7 @@ test("segue 1m/5m/15m × XAU/BTC em simultâneo: até 6 posições, 1 por slot",
   let i = 0
   const r = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings: wide,
-    trades: [], now, newId: () => `s${++i}`,
+    trades: [], now, newId: () => `s${++i}`, signalStates: baselines(reports),
   })
   assert.equal(r.trades.filter((t) => !t.closedAt).length, 6)
   const slots = new Set(r.trades.map((t) => `${t.symbol}-${t.timeframe}`))
@@ -217,13 +230,13 @@ test("segue 1m/5m/15m × XAU/BTC em simultâneo: até 6 posições, 1 por slot",
   // Segundo ciclo igual não duplica slots
   const r2 = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings: wide,
-    trades: r.trades, now, newId: () => `s${++i}`,
+    trades: r.trades, now, newId: () => `s${++i}`, signalStates: r.signalStates,
   })
   assert.equal(r2.trades.filter((t) => !t.closedAt).length, 6)
   // Com limite diário 3% e risco 1%/trade, o teto de risco aberto trava em 3
   const capped = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings,
-    trades: [], now, newId: () => `s${++i}`,
+    trades: [], now, newId: () => `s${++i}`, signalStates: baselines(reports),
   })
   assert.equal(capped.trades.filter((t) => !t.closedAt).length, 3)
 })
@@ -236,4 +249,204 @@ test("runAutoCloses por tick de preço (outro símbolo também fecha)", () => {
   ], now)
   assert.equal(r.trades.find((t) => t.id === "b")?.closeReason, "TP")
   assert.equal(r.trades.find((t) => t.id === "x")?.closedAt, null)
+})
+
+/* ---- Entradas apertadas: transição fresca + gates de força ---- */
+
+const sellReport = (over: Partial<AutoReport> = {}): AutoReport => report({
+  verdict: "SELL", score: -62, rsi: 42,
+  plan: {
+    direction: "SELL", entry: 3600, stopLoss: 3610, takeProfit1: 3582, takeProfit2: 3575,
+    riskReward1: 1.8, riskReward2: 2.5, invalidation: "Fecho 15m acima de 3610", basis: "test",
+  },
+  ...over,
+})
+
+test("transição fresca: WAIT/BLOCKED/oposto → BUY/SELL abre; contínuo não persegue", () => {
+  assert.ok(evaluateAutoOpen(openArgs()).trade) // WAIT → BUY
+  assert.ok(evaluateAutoOpen(openArgs({
+    previousSignal: { ...prevWait(), verdict: "BLOCKED" },
+  })).trade)
+  assert.ok(evaluateAutoOpen(openArgs({
+    previousSignal: { ...prevWait(), verdict: "SELL", score: -40 },
+  })).trade) // oposto → BUY
+  assert.ok(evaluateAutoOpen(openArgs({ report: sellReport() })).trade) // WAIT → SELL
+  const continuous = evaluateAutoOpen(openArgs({
+    previousSignal: { ...prevWait(), verdict: "BUY", score: 60 },
+  }))
+  assert.equal(continuous.trade, null)
+  assert.match(continuous.reasons.join(" "), /Sem transição fresca.*já estava BUY/)
+  const continuousSell = evaluateAutoOpen(openArgs({
+    report: sellReport(), previousSignal: { ...prevWait(), verdict: "SELL", score: -60 },
+  }))
+  assert.equal(continuousSell.trade, null)
+  assert.match(continuousSell.reasons.join(" "), /não perseguir/)
+})
+
+test("sem registo anterior ou intervalo >1 vela: regista base, não abre", () => {
+  const none = evaluateAutoOpen(openArgs({ previousSignal: null }))
+  assert.equal(none.trade, null)
+  assert.match(none.reasons.join(" "), /sem registo da vela anterior/)
+  const gap = evaluateAutoOpen(openArgs({
+    previousSignal: { ...prevWait(), closedCandleAt: now.getTime() - 3 * 15 * 60_000 },
+  }))
+  assert.equal(gap.trade, null)
+  assert.match(gap.reasons.join(" "), /intervalo sem registo/)
+})
+
+test("fecho de vela: intra-vela, mesma vela repetida e vela antiga não abrem", () => {
+  const intra = evaluateAutoOpen(openArgs({
+    report: report({ signalOnClosedCandle: false, closedCandleAt: null }),
+  }))
+  assert.equal(intra.trade, null)
+  assert.match(intra.reasons.join(" "), /fecho de vela 15m/)
+  const sameCandle = evaluateAutoOpen(openArgs({
+    previousSignal: { verdict: "WAIT", score: 10, closedCandleAt: now.getTime(), at: now.toISOString() },
+  }))
+  assert.equal(sameCandle.trade, null)
+  assert.match(sameCandle.reasons.join(" "), /Sem vela 15m nova fechada/)
+  const staleAt = new Date(now.getTime() + 20 * 60_000)
+  const stale = evaluateAutoOpen(openArgs({
+    now: staleAt, report: report({ updatedAt: staleAt.toISOString() }),
+  }))
+  assert.equal(stale.trade, null)
+  assert.match(stale.reasons.join(" "), /vela.*antiga|Vela.*antiga/)
+})
+
+test("score |55| e confiança 65 são mínimos duros (fraco/moderado nunca abre)", () => {
+  for (const score of [54, 43, 32, -43]) {
+    const d = evaluateAutoOpen(openArgs({ report: report({ score }) }))
+    assert.equal(d.trade, null, `score ${score}`)
+    assert.match(d.reasons.join(" "), /score/)
+  }
+  assert.ok(evaluateAutoOpen(openArgs({ report: report({ score: 55 }) })).trade)
+  const weakSell = evaluateAutoOpen(openArgs({ report: sellReport({ score: -54 }) }))
+  assert.equal(weakSell.trade, null)
+  assert.ok(evaluateAutoOpen(openArgs({ report: sellReport({ score: -55 }) })).trade)
+  const lowConf = evaluateAutoOpen(openArgs({ report: report({ confidence: 64 }) }))
+  assert.equal(lowConf.trade, null)
+  assert.match(lowConf.reasons.join(" "), /confiança 64 < 65/)
+  assert.ok(evaluateAutoOpen(openArgs({ report: report({ confidence: 65 }) })).trade)
+})
+
+test("maioria estrita dos TFs alinhada é obrigatória", () => {
+  for (const confluence of [{ aligned: 3, total: 7 }, { aligned: 3, total: 6 }, { aligned: 0, total: 0 }]) {
+    const d = evaluateAutoOpen(openArgs({ report: report({ confluence }) }))
+    assert.equal(d.trade, null, JSON.stringify(confluence))
+    assert.match(d.reasons.join(" "), /TFs alinhados/)
+  }
+  assert.ok(evaluateAutoOpen(openArgs({
+    report: report({ confluence: { aligned: 4, total: 7 } }),
+  })).trade)
+})
+
+test("distância à entrada ≤0.15R; acima é perseguir e faz skip com motivo", () => {
+  // Plano: entrada 3600, SL 3590 ⇒ R=10; 0.15R = 1.5
+  assert.ok(evaluateAutoOpen(openArgs({ report: report({ price: 3598.5 }) })).trade)
+  const chased = evaluateAutoOpen(openArgs({ report: report({ price: 3598.4 }) }))
+  assert.equal(chased.trade, null)
+  assert.match(chased.reasons.join(" "), /0\.16R da entrada — não perseguir/)
+  const chasedSell = evaluateAutoOpen(openArgs({ report: sellReport({ price: 3601.6 }) }))
+  assert.equal(chasedSell.trade, null)
+  assert.match(chasedSell.reasons.join(" "), /não perseguir/)
+})
+
+test("RSI extremo bloqueia na direção do extremo; desconhecido também", () => {
+  const hot = evaluateAutoOpen(openArgs({ report: report({ rsi: 70 }) }))
+  assert.equal(hot.trade, null)
+  assert.match(hot.reasons.join(" "), /RSI 15m 70 ≥ 70/)
+  assert.ok(evaluateAutoOpen(openArgs({ report: report({ rsi: 69 }) })).trade)
+  const cold = evaluateAutoOpen(openArgs({ report: sellReport({ rsi: 30 }) }))
+  assert.equal(cold.trade, null)
+  assert.match(cold.reasons.join(" "), /RSI 15m 30 ≤ 30/)
+  assert.ok(evaluateAutoOpen(openArgs({ report: sellReport({ rsi: 31 }) })).trade)
+  assert.equal(evaluateAutoOpen(openArgs({ report: report({ rsi: null }) })).trade, null)
+})
+
+test("WAIT/BLOCKED/neutro nunca abre, mesmo com score forte registado", () => {
+  for (const verdict of ["WAIT", "BLOCKED"] as const) {
+    const d = evaluateAutoOpen(openArgs({ report: report({ verdict, plan: null, score: 80 }) }))
+    assert.equal(d.trade, null)
+  }
+  const neutral = evaluateAutoOpen(openArgs({ report: report({ verdict: "WAIT", plan: null, score: -43 }) }))
+  assert.equal(neutral.trade, null)
+  assert.match(neutral.reasons[0], /score -43/)
+})
+
+test("ciclo: transição consome-se na vela — sem registo não abre, regista base e contínuo não abre", () => {
+  const strong = report()
+  // Sem estado guardado (ex.: primeira vez / após atualização): não abre.
+  const first = runAutoCycle({
+    enabled: true, reports: [strong], checklistOk: true, settings,
+    trades: [], now, newId: () => "a1", signalStates: {},
+  })
+  assert.equal(first.trades.length, 0)
+  assert.match(first.blockReasons[0], /XAUUSD 15m: Sem transição fresca/)
+  assert.equal(first.signalStates["XAUUSD:15m"].verdict, "BUY")
+  // Vela seguinte, sinal contínuo BUY: continua sem abrir (não perseguir).
+  const nextAt = new Date(now.getTime() + 15 * 60_000)
+  const nextReport = report({ updatedAt: nextAt.toISOString(), closedCandleAt: nextAt.getTime() })
+  const second = runAutoCycle({
+    enabled: true, reports: [nextReport], checklistOk: true, settings,
+    trades: first.trades, now: nextAt, newId: () => "a2", signalStates: first.signalStates,
+  })
+  assert.equal(second.trades.length, 0)
+  assert.match(second.blockReasons[0], /já estava BUY/)
+  // Volta a WAIT numa vela e BUY forte na seguinte: aí sim, abre.
+  const waitAt = new Date(nextAt.getTime() + 15 * 60_000)
+  const waitCycle = runAutoCycle({
+    enabled: true, checklistOk: true, settings, trades: second.trades, now: waitAt,
+    reports: [report({ verdict: "WAIT", plan: null, score: 5, updatedAt: waitAt.toISOString(), closedCandleAt: waitAt.getTime() })],
+    newId: () => "a3", signalStates: second.signalStates,
+  })
+  assert.match(waitCycle.blockReasons[0], /À espera: score \+5/)
+  const buyAt = new Date(waitAt.getTime() + 15 * 60_000)
+  const buyCycle = runAutoCycle({
+    enabled: true, checklistOk: true, settings, trades: waitCycle.trades, now: buyAt,
+    reports: [report({ updatedAt: buyAt.toISOString(), closedCandleAt: buyAt.getTime() })],
+    newId: () => "a4", signalStates: waitCycle.signalStates,
+  })
+  assert.equal(buyCycle.trades.filter((t) => !t.closedAt).length, 1)
+  assert.equal(buyCycle.blockReasons.length, 0)
+})
+
+test("ciclo: gate falhado na vela da transição não se repete na vela seguinte contínua", () => {
+  // Transição WAIT→BUY mas confiança 60: skip; vela seguinte BUY contínuo
+  // com confiança 80 já não abre (tarde demais, não perseguir).
+  const skipped = runAutoCycle({
+    enabled: true, reports: [report({ confidence: 60 })], checklistOk: true, settings,
+    trades: [], now, newId: () => "b1", signalStates: baselines([report()]),
+  })
+  assert.equal(skipped.trades.length, 0)
+  assert.match(skipped.blockReasons[0], /confiança 60 < 65/)
+  const nextAt = new Date(now.getTime() + 15 * 60_000)
+  const late = runAutoCycle({
+    enabled: true, checklistOk: true, settings, trades: [], now: nextAt,
+    reports: [report({ updatedAt: nextAt.toISOString(), closedCandleAt: nextAt.getTime() })],
+    newId: () => "b2", signalStates: skipped.signalStates,
+  })
+  assert.equal(late.trades.length, 0)
+  assert.match(late.blockReasons[0], /já estava BUY/)
+})
+
+test("ciclo: motivos de espera por símbolo+TF e posição aberta assinalada", () => {
+  const wait = report({ verdict: "WAIT", plan: null, score: -43 })
+  const r = runAutoCycle({
+    enabled: true, reports: [wait], checklistOk: true, settings,
+    trades: [trade({ direction: "SELL", stopLoss: 3610, takeProfit: 3582 })],
+    now, newId: () => "c1", signalStates: baselines([wait]),
+  })
+  assert.match(r.blockReasons[0], /posição aberta/)
+  const r2 = runAutoCycle({
+    enabled: true, reports: [wait], checklistOk: true, settings,
+    trades: [], now, newId: () => "c2", signalStates: baselines([wait]),
+  })
+  assert.match(r2.blockReasons[0], /XAUUSD 15m: À espera: score -43/)
+  // Desligado: sem motivos (UI não enche) e nada abre.
+  const off = runAutoCycle({
+    enabled: false, reports: [report()], checklistOk: true, settings,
+    trades: [], now, newId: () => "c3", signalStates: baselines([report()]),
+  })
+  assert.equal(off.trades.length, 0)
+  assert.equal(off.blockReasons.length, 0)
 })
