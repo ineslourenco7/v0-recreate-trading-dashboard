@@ -9,13 +9,16 @@ export async function GET(req: Request) {
   const q = new URL(req.url).searchParams
   const symbol = (q.get("symbol") ?? "XAUUSD").toUpperCase()
   const tf = (q.get("tf") ?? "15m") as Timeframe
+  const threshold = Number(q.get("threshold") ?? 55)
   if (symbol !== "XAUUSD" && symbol !== "BTCUSD")
     return Response.json({ error: "symbol deve ser XAUUSD ou BTCUSD" }, { status: 400 })
   if (!TIMEFRAMES.includes(tf))
     return Response.json({ error: "tf deve ser 1m, 5m, 15m, 30m, 1h, 4h ou 1d" }, { status: 400 })
+  if (!Number.isFinite(threshold) || threshold < 32 || threshold > 80)
+    return Response.json({ error: "threshold deve estar entre 32 e 80" }, { status: 400 })
   try {
     const candles = await fetchBacktestCandles(symbol as SymbolId, tf)
-    const result = backtest(candles, tf)
+    const result = backtest(candles, tf, threshold, { symbol: symbol as SymbolId, costs: true })
     return Response.json({
       symbol, tf, ...result,
       source: symbol === "XAUUSD" ? "Binance PAXGUSDT (proxy do ouro)" : "Binance BTCUSDT (proxy BTCUSD)",

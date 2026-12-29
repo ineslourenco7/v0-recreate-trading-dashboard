@@ -105,12 +105,26 @@ test("backtest runs, is conservative and reports R", () => {
   // série com regimes: subida, descida, subida
   const cs = [...trend(300, 0.25), ...trend(300, -0.25, 175).map((c, i) => ({ ...c, t: (300 + i) * 900_000 })),
     ...trend(300, 0.25, 100).map((c, i) => ({ ...c, t: (600 + i) * 900_000 }))]
-  const bt = backtest(cs, "15m")
+  const bt = backtest(cs, "15m", 32, { symbol: "XAUUSD" })
   assert.ok(bt.trades.length > 0)
   assert.equal(bt.wins + bt.losses, bt.trades.length)
   assert.ok(bt.trades.every((t) => ["TP", "SL", "timeout"].includes(t.outcome)))
   assert.ok(bt.disclaimer.includes("não garante"))
   assert.equal(backtest(flat(300), "15m").trades.length, 0)
+  // Walk-forward: 4 folds sequenciais somam os trades; amostra assinalada.
+  assert.equal(bt.folds.length, 4)
+  assert.equal(bt.folds.reduce((sum, f) => sum + f.trades, 0), bt.trades.length)
+  assert.ok(bt.folds.every((f, i) => i === 0 || (f.from ?? 0) >= (bt.folds[i - 1].from ?? 0)))
+  assert.equal(bt.sample.trades, bt.trades.length)
+  assert.match(bt.params, /Walk-forward.*custos simulados/)
+  // Custos penalizam: mesmo replay sem custos não pode ser pior em R total.
+  const noCosts = backtest(cs, "15m", 32, { symbol: "XAUUSD", costs: false })
+  assert.ok(noCosts.totalR >= bt.totalR, `${noCosts.totalR} >= ${bt.totalR}`)
+  // Limiar do auto (55) por omissão: nunca mais trades que limiar 32.
+  const strict = backtest(cs, "15m")
+  assert.equal(strict.threshold, 55)
+  assert.ok(strict.trades.length <= bt.trades.length)
+  assert.ok(strict.trades.every((t) => Math.abs(t.score) >= 55))
 })
 
 test("plan never puts SL on the wrong side (spot vs proxy divergence)", () => {

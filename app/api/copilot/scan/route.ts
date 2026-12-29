@@ -45,11 +45,17 @@ export async function GET() {
   const reports = priority.flatMap((tf) =>
     closedInputs.map((input) => {
       const r = buildSignal(input, calendar, tf)
+      const tfAnalysis = r.timeframes.find((t) => t.tf === tf)
       return {
         symbol: r.symbol, primaryTf: r.primaryTf, verdict: r.verdict, score: r.score,
         confidence: r.confidence,
         confluence: { aligned: r.confluence.aligned, total: r.confluence.total },
-        rsi: r.timeframes.find((t) => t.tf === tf)?.rsi ?? null,
+        rsi: tfAnalysis?.rsi ?? null,
+        session: r.session.name,
+        volatility: tfAnalysis
+          ? { regime: tfAnalysis.volatility.regime, percentile: tfAnalysis.volatility.percentile, atrPct: tfAnalysis.atrPct }
+          : null,
+        quality: r.quality,
         closedCandleAt: lastClosedAt(input, tf),
         signalOnClosedCandle: true,
         mock: r.mock, price: r.price,

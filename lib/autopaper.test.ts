@@ -18,6 +18,12 @@ const report = (over: Partial<AutoReport> = {}): AutoReport => ({
   confidence: 80, confluence: { aligned: 5, total: 7 }, rsi: 58,
   closedCandleAt: now.getTime(), signalOnClosedCandle: true,
   price: 3600, calendar: calOk, updatedAt: now.toISOString(),
+  session: "Londres",
+  volatility: { regime: "normal", percentile: 50, atrPct: 0.2 },
+  quality: {
+    grade: "A", score: 95, issues: [], proxyDivergencePct: 0.05,
+    proxySpreadBps: 2, staleMinutes: 0, checkedAt: now.toISOString(),
+  },
   plan: {
     direction: "BUY", entry: 3600, stopLoss: 3590, takeProfit1: 3618, takeProfit2: 3625,
     riskReward1: 1.8, riskReward2: 2.5, invalidation: "Fecho 15m abaixo de 3590", basis: "test",
@@ -47,8 +53,13 @@ test("abre BUY válido com lote/risco do plano", () => {
   const d = evaluateAutoOpen(openArgs())
   assert.ok(d.trade)
   assert.equal(d.trade.direction, "BUY")
-  assert.equal(d.trade.lot, 0.1) // 1% de 10000 = 100€; SL 10 × 100oz = 1000€/lote
-  assert.equal(d.trade.riskAmount, 100)
+  // 1% de 10000 = 100€; fill 3600.275 (custos), distância efetiva 10.55
+  // (SL + custo de saída) × 100oz = 1055€/lote ⇒ lote 0.09, risco 94.95€
+  assert.equal(d.trade.lot, 0.09)
+  assert.equal(d.trade.entry, 3600.275)
+  assert.equal(d.trade.riskAmount, 94.95)
+  assert.equal(d.trade.takeProfit2, 3625)
+  assert.ok((d.trade.costsEur ?? 0) > 0)
   assert.equal(d.trade.timeframe, "15m")
   assert.equal(d.trade.auto, true)
 })
@@ -172,8 +183,10 @@ test("ciclo: fecha SL, regista PnL/R/journal e não reabre no mesmo ciclo", () =
   })
   const closed = r.trades.find((t) => t.id === "x")!
   assert.equal(closed.closeReason, "SL")
-  assert.equal(closed.pnl, -110) // (3589-3600)×100×0.1
-  assert.equal(rMultiple(closed), -1.1)
+  // Fill de saída com custos: 3589 − 0.275 = 3588.725 ⇒ −112.75€
+  assert.equal(closed.exit, 3588.725)
+  assert.equal(closed.pnl, -112.75)
+  assert.equal(rMultiple(closed), -1.13)
   assert.equal(r.events.length, 1)
   assert.match(r.events[0].text, /stop loss/)
 })
@@ -202,7 +215,7 @@ test("ciclo: abre nos dois símbolos, respeita pausa/limite após fechos", () =>
   assert.equal(off.trades.length, 1)
 })
 
-test("segue 1m/5m/15m × XAU/BTC em simultâneo: até 6 posições, 1 por slot", () => {
+test("segue 1m/5m/15m × XAU/BTC: caps agregado/símbolo travam exposição duplicada", () => {
   const reports: AutoReport[] = []
   for (const symbol of ["XAUUSD", "BTCUSD"] as const) {
     for (const tf of ["15m", "5m", "1m"] as const) {
@@ -217,22 +230,24 @@ test("segue 1m/5m/15m × XAU/BTC em simultâneo: até 6 posições, 1 por slot",
         }))
     }
   }
-  // Limite diário largo para o teto de risco aberto não travar os 6 slots
+  // Mesmo com limite diário largo, caps agregado (4×1%) e por símbolo
+  // (2×1%) travam em 4 posições: 1m/5m/15m do mesmo símbolo não duplicam
+  // exposição ao tamanho inteiro.
   const wide = { balance: 10000, riskPct: 1, dailyLimitPct: 10 }
   let i = 0
   const r = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings: wide,
     trades: [], now, newId: () => `s${++i}`, signalStates: baselines(reports),
   })
-  assert.equal(r.trades.filter((t) => !t.closedAt).length, 6)
+  assert.equal(r.trades.filter((t) => !t.closedAt).length, 4)
   const slots = new Set(r.trades.map((t) => `${t.symbol}-${t.timeframe}`))
-  assert.equal(slots.size, 6)
+  assert.equal(slots.size, 4)
   // Segundo ciclo igual não duplica slots
   const r2 = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings: wide,
     trades: r.trades, now, newId: () => `s${++i}`, signalStates: r.signalStates,
   })
-  assert.equal(r2.trades.filter((t) => !t.closedAt).length, 6)
+  assert.equal(r2.trades.filter((t) => !t.closedAt).length, 4)
   // Com limite diário 3% e risco 1%/trade, o teto de risco aberto trava em 3
   const capped = runAutoCycle({
     enabled: true, reports, checklistOk: true, settings,
@@ -449,4 +464,156 @@ test("ciclo: motivos de espera por símbolo+TF e posição aberta assinalada", (
   })
   assert.equal(off.trades.length, 0)
   assert.equal(off.blockReasons.length, 0)
+})
+
+/* ---- Caps de exposição, filtros de contexto e gestão BE/parcial/trailing ---- */
+
+test("cap por símbolo reduz lote em vez de duplicar; direção oposta bloqueia", () => {
+  // Já há XAU 5m aberto com risco 150€; cap símbolo = 2% de 10000 = 200€,
+  // restam 50€ ⇒ lote reduzido (pretendido 0.09/94.95€ → 0.04).
+  const existing = trade({ id: "e", timeframe: "5m", lot: 0.15, riskAmount: 150 })
+  const d = evaluateAutoOpen(openArgs({ trades: [existing] }))
+  assert.ok(d.trade)
+  assert.equal(d.trade.lot, 0.04)
+  assert.ok((d.trade.riskAmount ?? 999) <= 50)
+  // Cap cheio: sem margem ≥25% do pretendido ⇒ bloqueia com motivo de cap.
+  const full = trade({ id: "f", timeframe: "5m", lot: 0.19, riskAmount: 190 })
+  const blocked = evaluateAutoOpen(openArgs({ trades: [full] }))
+  assert.equal(blocked.trade, null)
+  assert.match(blocked.reasons.join(" "), /caps de risco|Cap de risco/)
+  // Direção oposta no mesmo símbolo nunca abre (hedge/duplicação).
+  const opposite = trade({ id: "o", timeframe: "5m", direction: "SELL", stopLoss: 3610, takeProfit: 3582 })
+  const opp = evaluateAutoOpen(openArgs({ trades: [opposite] }))
+  assert.equal(opp.trade, null)
+  assert.match(opp.reasons.join(" "), /direção oposta/)
+  // Trade manual aberto também conta para a exposição.
+  const manual = trade({ id: "m", timeframe: "1h", auto: false, lot: 0.19, riskAmount: 190 })
+  assert.equal(evaluateAutoOpen(openArgs({ trades: [manual] })).trade, null)
+})
+
+test("exposure: SL em breakeven liberta cap (risco aberto ≈ 0)", async () => {
+  const { exposure, openRiskAmount } = await import("./autopaper.ts")
+  const protectedTrade = trade({ stopLoss: 3600.275, breakevenAt: now.toISOString() })
+  assert.equal(openRiskAmount(protectedTrade), 0)
+  const exp = exposure([trade(), protectedTrade], settings)
+  assert.equal(exp.aggregateCap, 300) // min(4×1%, limite diário 3%) de 10000
+  assert.equal(exp.symbolCap, 200) // 2×1%
+  assert.equal(exp.bySymbol.XAUUSD, 100) // só a posição não protegida
+})
+
+test("filtros sessão/volatilidade/qualidade bloqueiam abertura", () => {
+  const cases: [Partial<AutoReport>, RegExp][] = [
+    [{ session: "fora de sessão" }, /Fora de sessão/],
+    [{ session: "Ásia" }, /Sessão Ásia/], // 15m mas score 62 < 65
+    [{ session: null }, /sessão.*desconhecida/],
+    [{ volatility: { regime: "extrema", percentile: 95, atrPct: 0.8 } }, /Volatilidade extrema/],
+    [{ volatility: null }, /volatilidade.*desconhecida/],
+    [{ quality: null }, /Qualidade do feed.*desconhecida/],
+    [{
+      quality: {
+        grade: "C", score: 50, issues: ["Divergência spot↔proxy 0.500%"],
+        proxyDivergencePct: 0.5, proxySpreadBps: 2, staleMinutes: 0,
+        checkedAt: now.toISOString(),
+      },
+    }, /grau C/],
+  ]
+  for (const [over, re] of cases) {
+    const d = evaluateAutoOpen(openArgs({ report: report(over) }))
+    assert.equal(d.trade, null, JSON.stringify(over))
+    assert.match(d.reasons.join(" "), re)
+  }
+  // Ásia 15m com score ≥65 pode; BTC fora de sessão pode (24/7);
+  // volatilidade baixa/alta bloqueia 1m mas não 15m.
+  assert.ok(evaluateAutoOpen(openArgs({ report: report({ session: "Ásia", score: 66 }) })).trade)
+  const btcNight = report({
+    symbol: "BTCUSD", session: "fora de sessão", price: 100000,
+    plan: {
+      direction: "BUY", entry: 100000, stopLoss: 99500, takeProfit1: 100900,
+      takeProfit2: 101250, riskReward1: 1.8, riskReward2: 2.5,
+      invalidation: "x", basis: "test",
+    },
+  })
+  assert.ok(evaluateAutoOpen(openArgs({ report: btcNight })).trade)
+  const lowVol1m = report({
+    primaryTf: "1m", volatility: { regime: "baixa", percentile: 10, atrPct: 0.02 },
+  })
+  const d1m = evaluateAutoOpen(openArgs({
+    report: lowVol1m, previousSignal: prevWait("1m"),
+  }))
+  assert.equal(d1m.trade, null)
+  assert.match(d1m.reasons.join(" "), /Volatilidade baixa em 1m/)
+})
+
+test("custos >0.2R bloqueiam stop curto demais (1m)", () => {
+  const tight = report({
+    primaryTf: "1m",
+    plan: {
+      direction: "BUY", entry: 3600, stopLoss: 3598, takeProfit1: 3603.6,
+      takeProfit2: 3605, riskReward1: 1.8, riskReward2: 2.5,
+      invalidation: "x", basis: "test",
+    },
+  })
+  const d = evaluateAutoOpen(openArgs({ report: tight, previousSignal: prevWait("1m") }))
+  assert.equal(d.trade, null)
+  assert.match(d.reasons.join(" "), /Custos simulados.*0\.28R/)
+})
+
+test("gestão: breakeven a 1R, trailing aperta e nunca alarga, fecho trailing", async () => {
+  const { manageAutoTrade } = await import("./autopaper.ts")
+  const t = trade({ takeProfit2: 3625, initialStopLoss: 3590, originalLot: 0.1 })
+  // +1R = 3610: SL sobe para breakeven líquido 3600.275, evento BE.
+  const be = manageAutoTrade(t, { symbol: "XAUUSD", price: 3610, mock: false }, now)
+  assert.equal(be.trade.stopLoss, 3600.275)
+  assert.ok(be.trade.breakevenAt)
+  assert.equal(be.events[0].kind, "breakeven")
+  // Sobe a 3615 (peak): trailing = 3615 − 1R(10) = 3605.
+  const tr = manageAutoTrade(be.trade, { symbol: "XAUUSD", price: 3615, mock: false }, now)
+  assert.equal(tr.trade.stopLoss, 3605)
+  // Recua a 3612: SL não alarga.
+  const back = manageAutoTrade(tr.trade, { symbol: "XAUUSD", price: 3612, mock: false }, now)
+  assert.equal(back.trade.stopLoss, 3605)
+  assert.equal(back.trade.peakPrice, 3615)
+  // Cai ao trailing: fecha por trailing-stop com lucro protegido.
+  const closed = manageAutoTrade(back.trade, { symbol: "XAUUSD", price: 3604, mock: false }, now)
+  assert.equal(closed.trade.closeReason, "trailing-stop")
+  assert.ok((closed.trade.pnl ?? 0) > 0)
+  assert.equal(closed.events[0].kind, "closed")
+  // Mock não gere nada.
+  const mock = manageAutoTrade(t, { symbol: "XAUUSD", price: 3700, mock: true }, now)
+  assert.equal(mock.trade, t)
+})
+
+test("gestão: parcial 50% no TP1, resto em BE a caminho do TP2", async () => {
+  const { manageAutoTrade, openPnl } = await import("./autopaper.ts")
+  const t = trade({ lot: 0.1, takeProfit2: 3625, initialStopLoss: 3590, originalLot: 0.1 })
+  const partial = manageAutoTrade(t, { symbol: "XAUUSD", price: 3619, mock: false }, now)
+  assert.equal(partial.trade.closedAt, null)
+  assert.equal(partial.trade.lot, 0.05)
+  assert.equal(partial.trade.partialTaken, true)
+  assert.equal(partial.trade.takeProfit, 3625)
+  assert.equal(partial.trade.stopLoss, 3600.275) // breakeven líquido
+  // Realizado: 0.05 lote ao fill limite 3617.825 ⇒ (17.825×100×0.05)=89.13
+  assert.equal(partial.trade.realizedPnl, 89.12)
+  assert.equal(partial.events[0].kind, "partial")
+  // PnL aberto inclui parcial realizado.
+  assert.ok(openPnl(partial.trade, 3620) > 89.12)
+  // TP2 fecha o resto; PnL final soma parcial + resto.
+  const done = manageAutoTrade(partial.trade, { symbol: "XAUUSD", price: 3626, mock: false }, now)
+  assert.equal(done.trade.closeReason, "TP")
+  assert.ok((done.trade.pnl ?? 0) > 89.12)
+  // Sem TP2 ou lote mínimo: TP1 fecha total (comportamento antigo).
+  const noTp2 = manageAutoTrade(trade(), { symbol: "XAUUSD", price: 3619, mock: false }, now)
+  assert.equal(noTp2.trade.closeReason, "TP")
+  const tiny = manageAutoTrade(
+    trade({ lot: 0.01, takeProfit2: 3625 }), { symbol: "XAUUSD", price: 3619, mock: false }, now)
+  assert.equal(tiny.trade.closeReason, "TP")
+  // SELL simétrico: parcial no TP1 abaixo.
+  const sell = trade({
+    direction: "SELL", stopLoss: 3610, initialStopLoss: 3610,
+    takeProfit: 3582, takeProfit2: 3575, originalLot: 0.1,
+  })
+  const sellPartial = manageAutoTrade(sell, { symbol: "XAUUSD", price: 3581, mock: false }, now)
+  assert.equal(sellPartial.trade.lot, 0.05)
+  assert.equal(sellPartial.trade.stopLoss, 3599.725)
+  assert.ok((sellPartial.trade.realizedPnl ?? 0) > 0)
 })

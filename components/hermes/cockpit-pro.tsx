@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl, paperPnl,
+  CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl,
   type Direction, type PaperTrade, type SymbolId,
 } from "@/lib/cockpit"
 import {
-  closeReasonLabel, closeTrade, dailyLimitHit, lossPause, openAuto, rMultiple,
-  runAutoCloses, runAutoCycle, timeStopMinutes, type AutoEvent, type AutoReport, type AutoSignalStates,
+  closeReasonLabel, closeTrade, dailyLimitHit, exposure, lossPause, openAuto,
+  openPnl, rMultiple, runAutoCloses, runAutoCycle, timeStopMinutes,
+  type AutoEvent, type AutoReport, type AutoSignalStates,
 } from "@/lib/autopaper"
+import { costModelLabel, entryFill, marketFillCost } from "@/lib/execution"
 import { ResultsPanel } from "./results-panel"
 import type { BacktestResult, SignalReport, Timeframe } from "@/lib/signals"
 import type { Candle } from "@/lib/indicators"
@@ -163,6 +165,10 @@ export function CockpitPro() {
   const [btError, setBtError] = useState<string | null>(null)
   const [autoEnabled, setAutoEnabled] = useState(false)
   const [autoEvents, setAutoEvents] = useState<AutoEvent[]>([])
+  const [alerts, setAlerts] = useState<(AutoEvent & { id: string })[]>([])
+  const [alertsEnabled, setAlertsEnabled] = useState(true)
+  const alertsEnabledRef = useRef(true)
+  useEffect(() => { alertsEnabledRef.current = alertsEnabled }, [alertsEnabled])
   const [autoBlock, setAutoBlock] = useState<string[]>([])
   // Último veredito por símbolo+TF na vela fechada anterior (transição fresca).
   const [signalStates, setSignalStates] = useState<AutoSignalStates>({})
@@ -194,6 +200,7 @@ export function CockpitPro() {
           if (saved.riskPct) setRiskPct(String(saved.riskPct))
           if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
           if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
+          if (typeof saved.alertsEnabled === "boolean") setAlertsEnabled(saved.alertsEnabled)
           if (saved.signalStates && typeof saved.signalStates === "object") {
             signalStatesRef.current = saved.signalStates
             setSignalStates(saved.signalStates)
@@ -212,9 +219,9 @@ export function CockpitPro() {
     if (!hydrated) return
     localStorage.setItem(AUTO_STORE, JSON.stringify({
       enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
-      signalStates,
+      signalStates, alertsEnabled,
     }))
-  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, hydrated])
+  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, alertsEnabled, hydrated])
 
   const applyAuto = useCallback((result: {
     trades: PaperTrade[]; events: AutoEvent[]; blockReasons?: string[]
@@ -222,7 +229,22 @@ export function CockpitPro() {
   }) => {
     tradesRef.current = result.trades
     setTrades(result.trades)
-    if (result.events.length) setAutoEvents((ev) => [...result.events].reverse().concat(ev).slice(0, 30))
+    if (result.events.length) {
+      setAutoEvents((ev) => [...result.events].reverse().concat(ev).slice(0, 30))
+      if (alertsEnabledRef.current) {
+        const fresh = result.events.map((e) => ({ ...e, id: crypto.randomUUID() }))
+        setAlerts((a) => [...fresh.reverse(), ...a].slice(0, 5))
+        // Notificação do browser só se a utilizadora já deu permissão
+        // (pedida no botão dos alertas, nunca automaticamente).
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          for (const e of result.events) {
+            if (e.kind === "opened" || e.kind === "closed" || e.kind === "partial") {
+              try { new Notification("TradingRoom auto-paper", { body: e.text }) } catch { /* sem notificação */ }
+            }
+          }
+        }
+      }
+    }
     if (result.blockReasons) setAutoBlock(result.blockReasons)
     if (result.signalStates) {
       signalStatesRef.current = result.signalStates
@@ -246,6 +268,12 @@ export function CockpitPro() {
         closedCandleAt: null, signalOnClosedCandle: false,
         mock: main.mock, price: main.price, calendar: main.calendar,
         plan: main.plan, updatedAt: main.updatedAt,
+        session: main.session.name,
+        volatility: (() => {
+          const t = main.timeframes.find((x) => x.tf === main.primaryTf)
+          return t ? { regime: t.volatility.regime, percentile: t.volatility.percentile, atrPct: t.atrPct } : null
+        })(),
+        quality: main.quality,
       }]
       // Auto ligado (ou posições auto abertas p/ invalidação): scan simultâneo
       // 1m/5m/15m × XAU/BTC, independente do TF principal do gráfico.
@@ -332,12 +360,18 @@ export function CockpitPro() {
   function openPaper(direction: Direction) {
     if (price == null || !risk) return
     const stopLoss = num(sl, price)
+    const fill = entryFill(symbol, direction, price)
     setTrades((t) => [{
-      id: crypto.randomUUID(), symbol, direction, lot: risk.lot, entry: price,
+      id: crypto.randomUUID(), symbol, direction, lot: risk.lot, entry: fill,
       stopLoss, takeProfit: tp ? num(tp) : null,
+      takeProfit2: report?.plan?.direction === direction ? report.plan.takeProfit2 : null,
+      initialStopLoss: stopLoss, originalLot: risk.lot, partialTaken: false,
+      realizedPnl: 0, breakevenAt: null, peakPrice: price,
+      costsEur: Math.round(marketFillCost(symbol) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
       openedAt: new Date().toISOString(), closedAt: null, exit: null, pnl: null,
       timeframe: primaryTf, auto: false, score: report?.score,
-      riskAmount: Math.round(Math.abs(price - stopLoss) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
+      confidence: report?.confidence,
+      riskAmount: Math.round((Math.abs(fill - stopLoss) + marketFillCost(symbol)) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
       rMultiple: null, closeReason: null,
     }, ...t])
     // Com auto ligado a checklist mantém-se (senão o auto parava de abrir).
@@ -361,8 +395,8 @@ export function CockpitPro() {
     } catch (e) { setBtError(e instanceof Error ? e.message : "erro") } finally { setBtBusy(false) }
   }
   function exportJournal() {
-    const rows = [["fecho", "simbolo", "tf", "auto", "direcao", "lote", "entrada", "saida", "pnl_eur", "r", "motivo_fecho", "nota"],
-      ...closed.map((t) => [t.closedAt ?? "", t.symbol, t.timeframe ?? "", t.auto ? "sim" : "nao", t.direction, String(t.lot), String(t.entry), String(t.exit ?? ""), String(t.pnl ?? ""), String(rMultiple(t) ?? ""), closeReasonLabel(t.closeReason), (notes[t.id] ?? "").replaceAll(";", ",")])]
+    const rows = [["fecho", "simbolo", "tf", "auto", "direcao", "lote", "entrada", "saida", "pnl_eur", "r", "motivo_fecho", "score", "confianca", "custos_simulados_eur", "parcial_realizado_eur", "nota"],
+      ...closed.map((t) => [t.closedAt ?? "", t.symbol, t.timeframe ?? "", t.auto ? "sim" : "nao", t.direction, String(t.originalLot ?? t.lot), String(t.entry), String(t.exit ?? ""), String(t.pnl ?? ""), String(rMultiple(t) ?? ""), closeReasonLabel(t.closeReason), String(t.score ?? ""), String(t.confidence ?? ""), String(t.costsEur ?? ""), String(t.realizedPnl ?? ""), (notes[t.id] ?? "").replaceAll(";", ",")])]
     const blob = new Blob([rows.map((r) => r.join(";")).join("\n")], { type: "text/csv" })
     const a = document.createElement("a")
     a.href = URL.createObjectURL(blob); a.download = "journal-paper.csv"; a.click()
@@ -399,6 +433,12 @@ export function CockpitPro() {
             <p className="text-[12px] text-muted-foreground">
               {report ? `${report.confluence.label} · TF principal ${report.primaryTf} · sessão ${report.session.name} · ${report.source}` : "A ligar feed real…"}
               {report?.mock && <span className="ml-2 rounded-full border border-amber-400/60 px-2 py-0.5 font-bold text-amber-300">MOCK — NÃO OPERAR</span>}
+              {report?.quality && (
+                <span className={`ml-2 rounded-full border px-2 py-0.5 font-bold ${report.quality.grade === "A" ? "border-emerald-400/60 text-emerald-300" : report.quality.grade === "B" ? "border-cyan-400/60 text-cyan-300" : "border-red-400/60 text-red-300"}`}
+                  title={report.quality.issues.join(" ") || "Sem problemas detetados no feed/proxy."}>
+                  FEED {report.quality.grade} {report.quality.score}/100
+                </span>
+              )}
             </p>
             <p className="text-[11.5px] text-muted-foreground">
               Sem MT5 ligado — só paper. Sinais são leitura probabilística transparente, sem promessa de resultado.
@@ -439,6 +479,27 @@ export function CockpitPro() {
         {error && <p className="mt-2 text-sm font-semibold text-red-400">Falha ao analisar: {error}. Veredito não deve ser usado.</p>}
         {report?.warnings.map((w) => <p key={w} className="mt-1.5 text-[12.5px] font-semibold text-amber-300">⚠ {w}</p>)}
       </section>
+
+      {/* Alertas de abertura/fecho/gestão auto */}
+      {alerts.length > 0 && (
+        <div className="space-y-1.5" role="alert" aria-live="polite">
+          {alerts.map((a) => (
+            <div key={a.id} className={`flex items-start gap-2 rounded-xl border p-3 text-[13px] font-semibold ${
+              a.kind === "opened" ? "border-cyan-400/50 bg-cyan-400/10"
+              : a.kind === "closed" ? "border-amber-400/50 bg-amber-400/10"
+              : "border-emerald-400/50 bg-emerald-400/10"}`}>
+              <span aria-hidden>{a.kind === "opened" ? "🟢" : a.kind === "closed" ? "🏁" : "🛡️"}</span>
+              <p className="flex-1">{a.text}
+                <span className="ml-2 font-normal text-muted-foreground">
+                  {new Date(a.at).toLocaleTimeString("pt-PT")}
+                </span>
+              </p>
+              <button onClick={() => setAlerts((x) => x.filter((y) => y.id !== a.id))}
+                aria-label="Fechar alerta" className="rounded px-1.5 font-black text-muted-foreground hover:bg-secondary/60">×</button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Secções */}
       <nav className="flex gap-1 overflow-x-auto" aria-label="Secções do cockpit">
@@ -510,6 +571,18 @@ export function CockpitPro() {
                     {c.value == null ? "indisponível" : fmt(c.value)}</b> (n={c.n}) — {c.note}
                 </p>
               ))}
+              {report.quality && (
+                <p className="mt-1 text-[12.5px] text-muted-foreground">
+                  Qualidade do feed/proxy: <b className="text-foreground">grau {report.quality.grade} ({report.quality.score}/100)</b>
+                  {report.quality.proxyDivergencePct != null && <> · divergência spot↔proxy {fmt(report.quality.proxyDivergencePct, 3)}%</>}
+                  {report.quality.proxySpreadBps != null && <> · spread do proxy {fmt(report.quality.proxySpreadBps, 1)} bps</>}
+                  {report.quality.staleMinutes != null && <> · atraso velas auto {fmt(report.quality.staleMinutes, 1)} min</>}
+                  {report.quality.issues.length > 0
+                    ? <> · {report.quality.issues.join(" ")}</>
+                    : <> · sem problemas detetados.</>}
+                  {" "}Auto só abre com grau A/B.
+                </p>
+              )}
               <p className="mt-1 text-[12.5px] text-muted-foreground">
                 Níveis {report.primaryTf} ★: {report.timeframes.find((t) => t.tf === report.primaryTf)?.levels.map((l) =>
                   `${l.kind === "support" ? "S" : "R"} ${fmt(l.price)} (${signed(l.distancePct, 2)}%, ×${l.touches})`).join(" · ") || "—"}
@@ -579,9 +652,11 @@ export function CockpitPro() {
             </div>
           </section>
           <section className={card}>
-            <h2 className="text-sm font-black uppercase tracking-wide">Backtest histórico (paper, simplificado)</h2>
+            <h2 className="text-sm font-black uppercase tracking-wide">Backtest walk-forward (paper, com custos)</h2>
             <p className="mt-1 text-[12.5px] text-muted-foreground">
-              Replay do score deste TF sobre ~1000 velas do proxy gratuito. Sem spread/slippage/comissões/notícias — calibrar, não prometer.
+              Replay do score deste TF sobre ~1000 velas do proxy, transição fresca a |score| ≥ 55 (limiar do auto),
+              com spread/slippage simulados e 4 folds sequenciais para ver estabilidade entre regimes.
+              Score de um só TF — não replica confluência/calendário/gestão do auto. Calibrar, não prometer.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               {ALL_TF.map((tf) => (
@@ -605,6 +680,28 @@ export function CockpitPro() {
                   ].map(([k, v]) => (
                     <p key={k} className="rounded-lg border border-border/60 p-2">{k}<br /><b className="font-mono">{v}</b></p>
                   ))}
+                </div>
+                <p className="mt-2 text-[12px] font-semibold text-amber-300">Amostra: {bt.sample.verdict}</p>
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full min-w-[560px] text-left text-[12.5px]">
+                    <thead><tr className="text-muted-foreground">
+                      <th className="py-1">Fold walk-forward</th><th>Período</th><th>Trades</th>
+                      <th>Winrate</th><th>Total</th><th>Expectativa</th><th>Max DD</th>
+                    </tr></thead>
+                    <tbody>
+                      {bt.folds.map((f) => (
+                        <tr key={f.fold} className="border-t border-border/50">
+                          <td className="py-1 font-bold">{f.fold}/4</td>
+                          <td>{f.from ? new Date(f.from).toLocaleDateString("pt-PT") : "—"} → {f.to ? new Date(f.to).toLocaleDateString("pt-PT") : "—"}</td>
+                          <td>{f.trades}</td>
+                          <td>{f.winRate == null ? "—" : `${f.winRate}%`}</td>
+                          <td className={`font-mono font-bold ${f.totalR >= 0 ? "text-emerald-400" : "text-red-400"}`}>{signed(f.totalR, 2)}R</td>
+                          <td className="font-mono">{f.expectancyR == null ? "—" : `${signed(f.expectancyR, 2)}R`}</td>
+                          <td className="font-mono text-red-300">-{fmt(f.maxDrawdownR)}R</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
                 <p className="mt-2 text-[12px] text-muted-foreground">
                   {bt.params} · {bt.source} · {new Date(bt.from).toLocaleDateString("pt-PT")} → {new Date(bt.to).toLocaleDateString("pt-PT")}. {bt.disclaimer}
@@ -661,11 +758,18 @@ export function CockpitPro() {
             e abre sozinho SÓ em transição fresca para BUY/SELL forte confirmada por fecho de vela do TF
             (sinal já contínuo não abre tarde — não perseguir), com |score| ≥ 55, confiança ≥ 65,
             maioria dos TFs alinhada, RSI fora de extremo (BUY &lt; 70, SELL &gt; 30), preço a ≤ 0,15R da entrada,
-            plano/risco/checklist ok e calendário sem notícia — máx. 1 posição por símbolo+TF (até 6).
-            O risco aberto total nunca passa o limite diário: com risco {riskPct}%/trade e limite {dailyLimit}%/dia
-            cabem ~{Math.max(0, Math.min(6, Math.floor(num(dailyLimit, 3) / Math.max(0.01, num(riskPct, 1)))))} posições simultâneas por esse teto (prioridade 15m → 5m → 1m).
-            Acompanha o preço do feed (~15s) e fecha por SL/TP, invalidação do sinal ou time-stop
-            (48 velas do TF, máx. 7 dias), registando PnL/R no journal. Pausa após 2 losses seguidos
+            plano/risco/checklist ok, calendário sem notícia, sessão/volatilidade ok
+            (ouro fora de sessão não abre; Ásia só 15m forte; volatilidade extrema nunca)
+            e qualidade do feed/proxy grau A/B — máx. 1 posição por símbolo+TF, nunca direções
+            opostas no mesmo símbolo.
+            Caps de exposição: risco agregado ≤ min(limite diário, 4× risco/trade) e por símbolo
+            ≤ 2× risco/trade (conta também manuais; prioridade 15m → 5m → 1m) — se o cap restante
+            for menor, o lote é reduzido em vez de duplicar exposição 1m+5m+15m ao tamanho inteiro.
+            Fills com spread/slippage simulados ({costModelLabel("XAUUSD")}; BTC idem com os seus valores) —
+            custo &gt; 0,2R do stop bloqueia. Gestão: a +1R SL para breakeven e trailing a 1R do melhor
+            preço; no TP1 fecha 50% e o resto vai protegido para o TP2. Fecha ainda por SL/TP,
+            invalidação ou time-stop (48 velas do TF, máx. 7 dias), registando PnL/R no journal.
+            Pausa após 2 losses seguidos
             e ao atingir o limite diário (retoma no dia seguinte). Mock nunca abre nem fecha.
             <b className="text-foreground"> Sem MT5 real — só simulação.</b> Desligar trava aberturas novas;
             posições auto abertas continuam a ser geridas até fechar (ou fecha à mão abaixo).
@@ -685,6 +789,34 @@ export function CockpitPro() {
               </ul>
             )}
           </div>
+          {(() => {
+            const exp = exposure(trades, autoSettings)
+            return (
+              <p className="mt-2 text-[12.5px] text-muted-foreground">
+                Exposição aberta: <b className="text-foreground">{fmt(exp.aggregateRisk)} €</b> / cap agregado {fmt(exp.aggregateCap)} €
+                {" "}· XAUUSD {fmt(exp.bySymbol.XAUUSD)} € · BTCUSD {fmt(exp.bySymbol.BTCUSD)} € / cap por símbolo {fmt(exp.symbolCap)} €
+                {" "}· {exp.openCount} posição(ões) aberta(s) (auto+manual; SL em breakeven/trailing conta ≈0)
+              </p>
+            )
+          })()}
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[12.5px]">
+            <label className="flex items-center gap-1.5 font-semibold">
+              <input type="checkbox" checked={alertsEnabled} onChange={(e) => setAlertsEnabled(e.target.checked)} />
+              Alertas de abertura/fecho na página
+            </label>
+            <button
+              onClick={async () => {
+                if (typeof Notification === "undefined") return
+                if (Notification.permission === "default") await Notification.requestPermission()
+                setAlertsEnabled(true)
+              }}
+              className="rounded-md border border-border px-2 py-1 text-xs font-bold hover:bg-secondary/60">
+              {typeof Notification !== "undefined" && Notification.permission === "granted"
+                ? "Notificações do browser ativas"
+                : "Ativar notificações do browser"}
+            </button>
+            <span className="text-muted-foreground">Alertas só com a página aberta; sem servidor de push.</span>
+          </div>
           {openAuto(trades).length > 0 && (
             <div className="mt-2 space-y-1.5">
               {openAuto(trades).map((t) => {
@@ -693,8 +825,11 @@ export function CockpitPro() {
                 return (
                   <p key={t.id} className="rounded-lg border border-border/60 p-2 text-[12.5px]">
                     <b className={t.direction === "BUY" ? "text-emerald-400" : "text-red-400"}>{t.direction} {t.symbol} {t.timeframe}</b>
-                    {" "}{t.lot} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)} · TP {fmt(t.takeProfit)} · risco {fmt(t.riskAmount)} €
-                    {p != null && <> · agora {fmt(p)} (<b className={paperPnl(t, p) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(paperPnl(t, p), 2)} €</b>)</>}
+                    {" "}{t.lot}{t.originalLot && t.originalLot !== t.lot ? `/${t.originalLot}` : ""} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)}
+                    {t.breakevenAt ? " (BE/trailing)" : ""} · TP {fmt(t.takeProfit)}
+                    {t.partialTaken ? ` · parcial realizado ${signed(t.realizedPnl ?? 0, 2)} €` : ""}
+                    {" "}· risco inicial {fmt(t.riskAmount)} € · custos sim. {fmt(t.costsEur)} €
+                    {p != null && <> · agora {fmt(p)} (<b className={openPnl(t, p) >= 0 ? "text-emerald-400" : "text-red-400"}>{signed(openPnl(t, p), 2)} €</b>)</>}
                     {" "}· time-stop {deadline.toLocaleString("pt-PT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
                   </p>
                 )
@@ -712,7 +847,8 @@ export function CockpitPro() {
             Estado guardado neste browser (localStorage): toggle, saldo/risco/limite, trades, journal, eventos
             e último veredito por símbolo+TF (para detetar transição fresca; sem registo anterior não abre).
             O auto só corre com esta página aberta; movimentos entre polls (~15–30s) podem não ser apanhados
-            e não há spread/slippage simulados. Outro browser/dispositivo tem estado separado.
+            (peak/trailing só vê preços observados). Custos são pressupostos simulados, não cotação do broker.
+            Outro browser/dispositivo tem estado separado.
           </p>
         </section>
         <div className="grid gap-3 lg:grid-cols-2">
@@ -763,8 +899,8 @@ export function CockpitPro() {
                 <div key={t.id} className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border/60 p-2 text-sm">
                   <span className={t.direction === "BUY" ? "font-bold text-emerald-400" : "font-bold text-red-400"}>{t.direction}</span>
                   <span>{t.symbol} {t.timeframe ?? ""}{t.auto ? " · AUTO" : ""} {t.lot} @ {fmt(t.entry)} · SL {fmt(t.stopLoss)}{t.takeProfit ? ` · TP ${fmt(t.takeProfit)}` : ""}</span>
-                  <span className={(p != null && paperPnl(t, p) >= 0) ? "font-mono text-emerald-400" : "font-mono text-red-400"}>
-                    {p != null ? `${signed(paperPnl(t, p), 2)} €` : "sem preço real agora"}
+                  <span className={(p != null && openPnl(t, p) >= 0) ? "font-mono text-emerald-400" : "font-mono text-red-400"}>
+                    {p != null ? `${signed(openPnl(t, p), 2)} €` : "sem preço real agora"}
                   </span>
                   <button disabled={p == null} onClick={() => closePaper(t.id)}
                     className="rounded-md border border-border px-2 py-1 text-xs font-bold disabled:opacity-30">Fechar</button>

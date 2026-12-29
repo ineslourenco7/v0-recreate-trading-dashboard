@@ -13,6 +13,21 @@ export interface FeedSnapshot {
   note?: string
 }
 
+/** Qualidade medida do feed/proxy gratuito (ver lib/feed-quality.ts). */
+export interface FeedQuality {
+  grade: "A" | "B" | "C" | "blocked"
+  /** 0–100, penalizações transparentes em `issues`. */
+  score: number
+  issues: string[]
+  /** |preço − fecho proxy| / fecho proxy, em %. Null = sem referência. */
+  proxyDivergencePct: number | null
+  /** Spread do proxy Binance (bookTicker) em bps. Null = desconhecido. */
+  proxySpreadBps: number | null
+  /** Atraso da última vela fechada dos TFs do auto (1/5/15m), minutos. */
+  staleMinutes: number | null
+  checkedAt: string
+}
+
 export interface CalendarState {
   available: boolean
   blocked: boolean
@@ -149,7 +164,9 @@ export function calcRisk(i: RiskInput): RiskResult {
   return { riskAmount, stopDistance, lot, rewardRisk, blocked: blockReasons.length > 0, blockReasons }
 }
 
-export type CloseReason = "SL" | "TP" | "invalidation" | "time-stop" | "manual"
+export type CloseReason =
+  | "SL" | "TP" | "invalidation" | "time-stop" | "manual"
+  | "breakeven" | "trailing-stop"
 
 export interface PaperTrade {
   id: string
@@ -173,6 +190,23 @@ export interface PaperTrade {
   /** Score do veredito à entrada e texto de invalidação do plano. */
   score?: number
   invalidation?: string
+  /** Confiança à entrada (calibração; concordância TFs, não prob. de ganho). */
+  confidence?: number
+  /**
+   * Gestão auto (breakeven 1R / TP parcial / trailing):
+   * `lot` é o lote RESTANTE aberto; `originalLot` o inicial. PnL já
+   * realizado em parcial fica em `realizedPnl` e soma no fecho final.
+   */
+  originalLot?: number
+  initialStopLoss?: number
+  takeProfit2?: number | null
+  partialTaken?: boolean
+  realizedPnl?: number
+  breakevenAt?: string | null
+  /** Melhor preço observado a favor (base do trailing). */
+  peakPrice?: number | null
+  /** Custos simulados acumulados em € (spread/slippage, ver execution.ts). */
+  costsEur?: number
 }
 
 export function paperPnl(t: Pick<PaperTrade, "symbol" | "direction" | "lot" | "entry">, exit: number): number {

@@ -19,26 +19,45 @@
  *   fraco/moderado nunca abrem.
  * - Abre só com toggle ligado, veredito BUY/SELL com plano, feed real
  *   (mock NUNCA abre), calendário disponível e fora de janela de notícia,
- *   checklist pré-trade completa e risco válido (lote, R:R ≥ 1.5).
- * - Máx. 1 posição aberta por símbolo+timeframe, máx. 4 auto abertas e
- *   risco aberto total ≤ limite diário.
+ *   checklist pré-trade completa e risco válido (lote, R:R ≥ 1.5 já com
+ *   custos simulados).
+ * - Filtros de contexto: sessão (XAU fora de sessão não abre; Ásia só 15m
+ *   forte), volatilidade (extrema nunca; baixa/alta bloqueiam 1m) e
+ *   qualidade do feed/proxy (grau A/B obrigatório; C/blocked não abre).
+ * - Exposição: máx. 1 posição por símbolo+TF, nunca direções opostas no
+ *   mesmo símbolo, cap de risco agregado (≤ min(limite diário, 4× risco/
+ *   trade)) e cap por símbolo (≤ 2× risco/trade) contando também trades
+ *   manuais abertos. Se o cap restante for menor que o risco pretendido,
+ *   o lote é reduzido para caber (mín. 0.01 e ≥25% do pretendido) em vez
+ *   de duplicar exposição ao tamanho inteiro em 1m+5m+15m.
+ * - Custos simulados (lib/execution.ts): spread+slippage assumidos nos
+ *   fills de entrada/saída; custo ida+volta > 0.2R bloqueia (stop curto
+ *   demais para pagar custos). Não é cotação do broker.
  * - Pausa de novas aberturas após 2 losses consecutivos (até ao dia
  *   seguinte) e ao atingir o limite diário de perda.
- * - Fecha por SL/TP ao preço do feed, invalidação (score inverte além do
- *   limiar oposto) ou time-stop (48 velas do TF, máx. 7 dias). Fechos de
- *   gestão correm mesmo com o toggle desligado; o toggle só trava aberturas.
- * - Mock/sem preço nunca fecha: sem preço real não se inventa saída.
- * - Regista PnL, múltiplo R e motivo de fecho para o journal.
+ * - Gestão: a +1R o SL sobe para breakeven (entrada + custo de saída) e
+ *   passa a trailing a 1R atrás do melhor preço observado (só aperta,
+ *   nunca alarga); no TP1 fecha 50% (parcial, se houver TP2 e lote >0.01),
+ *   protege o resto em breakeven e aponta ao TP2. Fecha ainda por SL/TP,
+ *   invalidação (score inverte além do limiar oposto) ou time-stop
+ *   (48 velas do TF, máx. 7 dias). Gestão corre mesmo com toggle desligado.
+ * - Mock/sem preço nunca fecha nem gere: sem preço real não se inventa saída.
+ * - Regista PnL (incl. parcial realizado e custos), múltiplo R e motivo.
  *
  * Limites honestos: corre no browser com a página aberta (poll ~15–30s);
- * movimentos entre polls podem não ser apanhados; sem spread/slippage.
- * TP preenche ao nível (ordem limite), SL ao preço observado (stop-market).
+ * movimentos entre polls podem não ser apanhados (peak/trailing só vê
+ * preços observados). TP preenche ao nível menos meio spread (limite);
+ * SL/invalidação/time-stop ao preço observado menos custo de mercado.
  */
 import {
   CONTRACT_SIZE, calcRisk, consecutiveLosses, dayPnl, paperPnl,
-  type CalendarState, type CloseReason, type Direction, type PaperTrade,
-  type SymbolId, type Verdict,
+  type CalendarState, type CloseReason, type Direction, type FeedQuality,
+  type PaperTrade, type SymbolId, type Verdict,
 } from "./cockpit.ts"
+import {
+  costInR, entryFill, exitFill, limitFillCost, marketFillCost, MAX_COST_R,
+} from "./execution.ts"
+import { feedQualityOkForAuto } from "./feed-quality.ts"
 import type { Timeframe, TradePlan } from "./signals.ts"
 
 export const TF_MINUTES: Record<Timeframe, number> = {
@@ -58,6 +77,13 @@ export const AUTO_MAX_ENTRY_DISTANCE_R = 0.15
 /** RSI extremo bloqueia entrada na direção do extremo. */
 export const AUTO_RSI_BUY_MAX = 70
 export const AUTO_RSI_SELL_MIN = 30
+/** Caps de exposição (múltiplos do risco/trade; ver cabeçalho). */
+export const MAX_AGGREGATE_RISK_MULT = 4
+export const MAX_SYMBOL_RISK_MULT = 2
+/** Gestão: breakeven/trailing a partir de +1R; parcial de 50% no TP1. */
+export const BREAKEVEN_R = 1
+export const TRAILING_R = 1
+export const PARTIAL_FRACTION = 0.5
 
 export function timeStopMinutes(tf: string): number {
   const bar = TF_MINUTES[tf as Timeframe] ?? 15
@@ -93,6 +119,12 @@ export interface AutoReport {
   calendar: CalendarState
   plan: TradePlan | null
   updatedAt: string
+  /** Sessão de mercado (indicators.sessionAt). Null = desconhecida ⇒ não abre. */
+  session?: string | null
+  /** Regime de volatilidade do TF principal. Null = desconhecido ⇒ não abre. */
+  volatility?: { regime: string; percentile: number | null; atrPct: number | null } | null
+  /** Qualidade do feed/proxy. Sem grau A/B não abre. */
+  quality?: FeedQuality | null
 }
 
 /**
@@ -114,11 +146,14 @@ export interface AutoRiskSettings {
   balance: number
   riskPct: number
   dailyLimitPct: number
+  /** Caps opcionais (% do saldo); por omissão 4×/2× o risco/trade. */
+  maxAggregateRiskPct?: number
+  maxSymbolRiskPct?: number
 }
 
 export interface AutoEvent {
   at: string
-  kind: "opened" | "closed" | "paused"
+  kind: "opened" | "closed" | "paused" | "partial" | "breakeven" | "trailing"
   text: string
 }
 
@@ -126,10 +161,67 @@ const dayOf = (iso: string) => iso.slice(0, 10)
 export const isOpen = (t: PaperTrade) => !t.closedAt
 export const openAuto = (trades: PaperTrade[]) => trades.filter((t) => t.auto && isOpen(t))
 
-/** Risco inicial real do trade (€), do registo ou recalculado do SL. */
+/** Risco inicial real do trade (€), do registo ou recalculado do SL inicial. */
 export function tradeRiskAmount(t: PaperTrade): number {
   if (t.riskAmount && t.riskAmount > 0) return t.riskAmount
-  return Math.abs(t.entry - t.stopLoss) * CONTRACT_SIZE[t.symbol] * t.lot
+  return Math.abs(t.entry - (t.initialStopLoss ?? t.stopLoss))
+    * CONTRACT_SIZE[t.symbol] * (t.originalLot ?? t.lot)
+}
+
+/**
+ * Risco ainda em aberto (€): lote restante × distância entrada→SL atual.
+ * SL em breakeven/trailing além da entrada ⇒ risco ≈ 0 (lucro protegido),
+ * o que liberta cap para outras posições sem duplicar exposição real.
+ */
+export function openRiskAmount(t: PaperTrade): number {
+  if (t.closedAt) return 0
+  const downside = t.direction === "BUY" ? t.entry - t.stopLoss : t.stopLoss - t.entry
+  return Math.max(0, downside) * CONTRACT_SIZE[t.symbol] * t.lot
+}
+
+export interface Exposure {
+  openCount: number
+  aggregateRisk: number
+  bySymbol: Record<SymbolId, number>
+  aggregateCap: number
+  symbolCap: number
+}
+
+/** Caps em € a partir das definições (agregado também ≤ limite diário). */
+export function riskCaps(s: AutoRiskSettings): { aggregateCap: number; symbolCap: number } {
+  if (!(s.balance > 0) || !(s.riskPct > 0)) return { aggregateCap: 0, symbolCap: 0 }
+  const aggPct = Math.min(
+    s.maxAggregateRiskPct ?? MAX_AGGREGATE_RISK_MULT * s.riskPct,
+    s.dailyLimitPct > 0 ? s.dailyLimitPct : Infinity,
+  )
+  const symPct = Math.min(s.maxSymbolRiskPct ?? MAX_SYMBOL_RISK_MULT * s.riskPct, aggPct)
+  return {
+    aggregateCap: Math.round(s.balance * aggPct) / 100,
+    symbolCap: Math.round(s.balance * symPct) / 100,
+  }
+}
+
+/** Exposição aberta total (auto + manual) vs caps — para gates e UI. */
+export function exposure(trades: PaperTrade[], s: AutoRiskSettings): Exposure {
+  const open = trades.filter(isOpen)
+  const bySymbol: Record<SymbolId, number> = { XAUUSD: 0, BTCUSD: 0 }
+  for (const t of open) bySymbol[t.symbol] += openRiskAmount(t)
+  const caps = riskCaps(s)
+  return {
+    openCount: open.length,
+    aggregateRisk: Math.round(open.reduce((sum, t) => sum + openRiskAmount(t), 0) * 100) / 100,
+    bySymbol: {
+      XAUUSD: Math.round(bySymbol.XAUUSD * 100) / 100,
+      BTCUSD: Math.round(bySymbol.BTCUSD * 100) / 100,
+    },
+    ...caps,
+  }
+}
+
+/** PnL aberto estimado: parcial realizado + restante ao fill de saída de mercado. */
+export function openPnl(t: PaperTrade, price: number): number {
+  const exit = exitFill(t.symbol, t.direction, price, "market")
+  return Math.round(((t.realizedPnl ?? 0) + paperPnl(t, exit)) * 100) / 100
 }
 
 export function rMultiple(t: PaperTrade): number | null {
@@ -212,6 +304,31 @@ export function evaluateAutoOpen(args: {
       reasons.push("Sem transição fresca: intervalo sem registo (>1 vela) — nova base, não perseguir.")
     else if (prev.verdict === report.verdict)
       reasons.push(`Sem transição fresca: já estava ${report.verdict} na vela anterior — não perseguir.`)
+    // Filtro de sessão: ouro fora de sessão tem spread/slippage piores e
+    // movimentos menos limpos; Ásia só 15m com score extra-forte. BTC é
+    // 24/7 — sem bloqueio de sessão (volatilidade/qualidade tratam do resto).
+    if (!report.session)
+      reasons.push("À espera: sessão de mercado desconhecida — sem abrir às cegas.")
+    else if (report.symbol === "XAUUSD" && report.session === "fora de sessão")
+      reasons.push("Fora de sessão (ouro): liquidez baixa — auto não abre.")
+    else if (report.symbol === "XAUUSD" && report.session === "Ásia"
+      && (report.primaryTf !== "15m" || Math.abs(report.score) < 65))
+      reasons.push(`Sessão Ásia (ouro): só 15m com |score| ≥ 65 (este é ${report.primaryTf}, score ${signed(report.score)}).`)
+    // Filtro de volatilidade do TF principal.
+    const vol = report.volatility
+    if (!vol || vol.regime === "insuficiente")
+      reasons.push("À espera: volatilidade (ATR) desconhecida — sem abrir às cegas.")
+    else if (vol.regime === "extrema")
+      reasons.push(`Volatilidade extrema (ATR percentil ${vol.percentile ?? "?"}) — stops são varridos; não abrir.`)
+    else if (vol.regime === "baixa" && report.primaryTf === "1m")
+      reasons.push("Volatilidade baixa em 1m — movimento pode não pagar spread/slippage; não abrir.")
+    else if (vol.regime === "alta" && report.primaryTf === "1m")
+      reasons.push("Volatilidade alta em 1m — ruído/slippage demasiado; esperar 5m/15m.")
+    // Qualidade do feed/proxy: grau A/B obrigatório.
+    if (!feedQualityOkForAuto(report.quality))
+      reasons.push(report.quality
+        ? `Qualidade do feed/proxy grau ${report.quality.grade} (${report.quality.score}/100) — auto só abre com A/B. ${report.quality.issues[0] ?? ""}`.trim()
+        : "Qualidade do feed/proxy desconhecida — sem abrir às cegas.")
   }
   if (!report.plan || report.plan.direction !== report.verdict)
     reasons.push("Sem plano entrada/SL/TP coerente com o veredito.")
@@ -237,18 +354,27 @@ export function evaluateAutoOpen(args: {
   const slOk = dir === "BUY" ? plan.stopLoss < price : plan.stopLoss > price
   const tpOk = dir === "BUY" ? plan.takeProfit1 > price : plan.takeProfit1 < price
   if (!slOk || !tpOk) return { trade: null, reasons: ["SL/TP do plano do lado errado do preço atual."] }
+  // Custos simulados vs tamanho do stop: stop curto demais não paga spread.
+  const cR = costInR(report.symbol, riskDist)
+  if (cR > MAX_COST_R)
+    return { trade: null, reasons: [`Custos simulados (spread+slippage) = ${cR.toFixed(2)}R do stop — acima de ${MAX_COST_R}R, não abrir neste TF.`] }
 
   const sameSlot = trades.some((t) => isOpen(t) && t.symbol === report.symbol
     && (t.timeframe === report.primaryTf || !t.timeframe))
   if (sameSlot)
     return { trade: null, reasons: [`Já há posição aberta em ${report.symbol} ${report.primaryTf} (máx. 1 por símbolo+TF).`] }
+  // Exposição duplicada/hedge inútil: nunca direção oposta no mesmo símbolo.
+  const oppositeOpen = trades.some((t) => isOpen(t) && t.symbol === report.symbol && t.direction !== dir)
+  if (oppositeOpen)
+    return { trade: null, reasons: [`Já há posição ${dir === "BUY" ? "SELL" : "BUY"} aberta em ${report.symbol} — não abrir direção oposta no mesmo símbolo.`] }
   const open = openAuto(trades)
   if (open.length >= MAX_OPEN_AUTO)
     return { trade: null, reasons: [`Máx. ${MAX_OPEN_AUTO} posições auto abertas.`] }
-  const openRisk = open.reduce((s, t) => s + tradeRiskAmount(t), 0)
-  const dailyLimitAmount = (settings.balance * settings.dailyLimitPct) / 100
-  if (dailyLimitAmount > 0 && openRisk >= dailyLimitAmount)
-    return { trade: null, reasons: ["Risco aberto total já atinge o limite diário."] }
+  const exp = exposure(trades, settings)
+  if (exp.aggregateCap > 0 && exp.aggregateRisk >= exp.aggregateCap)
+    return { trade: null, reasons: [`Cap de risco agregado atingido (${exp.aggregateRisk.toFixed(2)} € / ${exp.aggregateCap.toFixed(2)} €).`] }
+  if (exp.symbolCap > 0 && exp.bySymbol[report.symbol] >= exp.symbolCap)
+    return { trade: null, reasons: [`Cap de risco em ${report.symbol} atingido (${exp.bySymbol[report.symbol].toFixed(2)} € / ${exp.symbolCap.toFixed(2)} €) — exposição duplicada no símbolo.`] }
 
   const lastAutoClose = trades
     .filter((t) => t.auto && t.closedAt && t.symbol === report.symbol && t.timeframe === report.primaryTf)
@@ -265,9 +391,15 @@ export function evaluateAutoOpen(args: {
   if (dailyLimitHit(trades, settings, now))
     return { trade: null, reasons: ["Limite diário de perda atingido — parar hoje."] }
 
+  // Fill de entrada adverso (spread/slippage simulados) e SL efetivo com
+  // custo de saída reservado: lote e R:R já nascem líquidos de custos.
+  const fill = entryFill(report.symbol, dir, price)
+  const exitCost = marketFillCost(report.symbol)
+  const dirSign = dir === "BUY" ? 1 : -1
   const risk = calcRisk({
     symbol: report.symbol, balance: settings.balance, riskPct: settings.riskPct,
-    entry: price, stopLoss: plan.stopLoss, takeProfit: plan.takeProfit1,
+    entry: fill, stopLoss: plan.stopLoss - dirSign * exitCost,
+    takeProfit: exitFill(report.symbol, dir, plan.takeProfit1, "limit"),
     dailyLimitPct: settings.dailyLimitPct,
     dayPnl: dayPnl(trades, dayOf(now.toISOString())),
     // A pausa de 2 losses já foi tratada acima com regra de dia seguinte;
@@ -275,18 +407,38 @@ export function evaluateAutoOpen(args: {
     consecutiveLosses: 0,
   })
   if (risk.blocked) return { trade: null, reasons: risk.blockReasons }
-  if (dailyLimitAmount > 0 && openRisk + risk.riskAmount > dailyLimitAmount)
-    return { trade: null, reasons: ["Esta abertura faria o risco aberto total passar o limite diário."] }
 
-  const riskAmount = Math.round(Math.abs(price - plan.stopLoss) * CONTRACT_SIZE[report.symbol] * risk.lot * 100) / 100
+  // Caps agregado/por símbolo: reduz o lote para caber no restante em vez
+  // de duplicar exposição; abaixo de 25% do pretendido não vale a pena.
+  const effRiskDist = Math.abs(fill - plan.stopLoss) + exitCost
+  const perLotRisk = effRiskDist * CONTRACT_SIZE[report.symbol]
+  let lot = risk.lot
+  const intendedRisk = perLotRisk * lot
+  const remaining = Math.min(
+    exp.aggregateCap - exp.aggregateRisk,
+    exp.symbolCap - exp.bySymbol[report.symbol],
+  )
+  if (remaining < intendedRisk) {
+    lot = Math.floor((remaining / perLotRisk) * 100) / 100
+    if (lot < 0.01 || perLotRisk * lot < intendedRisk * 0.25)
+      return { trade: null, reasons: [`Sem margem nos caps de risco (restam ${Math.max(0, remaining).toFixed(2)} €; agregado ${exp.aggregateRisk.toFixed(2)}/${exp.aggregateCap.toFixed(2)} €, ${report.symbol} ${exp.bySymbol[report.symbol].toFixed(2)}/${exp.symbolCap.toFixed(2)} €).`] }
+  }
+
+  const riskAmount = Math.round(perLotRisk * lot * 100) / 100
+  const round = (n: number) => Math.round(n * 100000) / 100000
   return {
     reasons: [],
     trade: {
-      id: args.id, symbol: report.symbol, direction: dir, lot: risk.lot,
-      entry: price, stopLoss: plan.stopLoss, takeProfit: plan.takeProfit1,
+      id: args.id, symbol: report.symbol, direction: dir, lot,
+      entry: round(fill), stopLoss: plan.stopLoss, takeProfit: plan.takeProfit1,
+      takeProfit2: plan.takeProfit2, initialStopLoss: plan.stopLoss,
+      originalLot: lot, partialTaken: false, realizedPnl: 0,
+      breakevenAt: null, peakPrice: price,
+      costsEur: Math.round(marketFillCost(report.symbol) * CONTRACT_SIZE[report.symbol] * lot * 100) / 100,
       openedAt: now.toISOString(), closedAt: null, exit: null, pnl: null,
       timeframe: report.primaryTf, auto: true, riskAmount, rMultiple: null,
-      closeReason: null, score: report.score, invalidation: plan.invalidation,
+      closeReason: null, score: report.score, confidence: report.confidence,
+      invalidation: plan.invalidation,
     },
   }
 }
@@ -300,6 +452,22 @@ export interface PriceTick {
   verdict?: Verdict | null
 }
 
+const dirSignOf = (t: PaperTrade) => (t.direction === "BUY" ? 1 : -1)
+/** Distância de risco inicial (entrada→SL inicial), base de 1R. */
+export const initialRiskDistance = (t: PaperTrade) =>
+  Math.abs(t.entry - (t.initialStopLoss ?? t.stopLoss))
+/** Nível de breakeven líquido: entrada + custo de saída de mercado. */
+export const breakevenLevel = (t: PaperTrade) =>
+  t.entry + dirSignOf(t) * marketFillCost(t.symbol)
+/** Parcial no TP1 é possível? (TP2 existe, ainda não feita, lote divisível) */
+export const canPartial = (t: PaperTrade) =>
+  Boolean(!t.partialTaken && t.takeProfit != null && t.takeProfit2 != null && t.lot > 0.01)
+
+/**
+ * Decisão de fecho TOTAL. `exit` é o preço/nível observado (antes de
+ * custos); closeTrade aplica o fill simulado. TP1 com parcial possível
+ * não fecha total aqui — quem trata é manageAutoTrade.
+ */
 export function evaluateAutoClose(
   t: PaperTrade, tick: PriceTick, now: Date,
 ): { exit: number; reason: CloseReason } | null {
@@ -307,9 +475,16 @@ export function evaluateAutoClose(
   if (tick.mock || tick.price == null || !Number.isFinite(tick.price)) return null
   const price = tick.price
   const buy = t.direction === "BUY"
-  // SL: stop-market, sai ao preço observado. TP: limite, sai ao nível.
-  if (buy ? price <= t.stopLoss : price >= t.stopLoss) return { exit: price, reason: "SL" }
-  if (t.takeProfit != null && (buy ? price >= t.takeProfit : price <= t.takeProfit))
+  // SL primeiro (conservador): stop-market ao preço observado. Se o SL já
+  // estava em breakeven/trailing, o motivo diz isso.
+  if (buy ? price <= t.stopLoss : price >= t.stopLoss) {
+    const locked = dirSignOf(t) * (t.stopLoss - t.entry)
+    const reason: CloseReason = locked > marketFillCost(t.symbol) + 1e-9
+      ? "trailing-stop" : t.breakevenAt ? "breakeven" : "SL"
+    return { exit: price, reason }
+  }
+  if (t.takeProfit != null && (buy ? price >= t.takeProfit : price <= t.takeProfit)
+    && !canPartial(t))
     return { exit: t.takeProfit, reason: "TP" }
   const flipped = tick.score != null && (buy ? tick.score <= -INVALIDATION_SCORE : tick.score >= INVALIDATION_SCORE)
   const opposite = tick.verdict != null && tick.verdict !== "WAIT" && tick.verdict !== "BLOCKED" && tick.verdict !== t.direction
@@ -319,11 +494,21 @@ export function evaluateAutoClose(
   return null
 }
 
-export function closeTrade(t: PaperTrade, exit: number, reason: CloseReason, now: Date): PaperTrade {
-  const pnl = paperPnl(t, exit)
+/**
+ * Fecha o lote restante ao fill simulado a partir do preço/nível observado
+ * (`rawExit`): TP paga meio spread (limite), restantes custo de mercado.
+ * PnL final = parcial já realizado + restante. Também usado no fecho manual.
+ */
+export function closeTrade(t: PaperTrade, rawExit: number, reason: CloseReason, now: Date): PaperTrade {
+  const fill = exitFill(t.symbol, t.direction, rawExit, reason === "TP" ? "limit" : "market")
+  const exitCostEur = (reason === "TP" ? limitFillCost(t.symbol) : marketFillCost(t.symbol))
+    * CONTRACT_SIZE[t.symbol] * t.lot
+  const pnl = Math.round(((t.realizedPnl ?? 0) + paperPnl(t, fill)) * 100) / 100
   const risk = tradeRiskAmount(t)
   return {
-    ...t, closedAt: now.toISOString(), exit, pnl, closeReason: reason,
+    ...t, closedAt: now.toISOString(), exit: Math.round(fill * 100000) / 100000,
+    pnl, closeReason: reason,
+    costsEur: Math.round(((t.costsEur ?? 0) + exitCostEur) * 100) / 100,
     rMultiple: risk > 0 ? Math.round((pnl / risk) * 100) / 100 : null,
   }
 }
@@ -331,6 +516,7 @@ export function closeTrade(t: PaperTrade, exit: number, reason: CloseReason, now
 const REASON_LABEL: Record<CloseReason, string> = {
   SL: "stop loss", TP: "take profit", invalidation: "invalidação do sinal",
   "time-stop": "time-stop", manual: "fecho manual",
+  breakeven: "breakeven (SL protegido a 1R)", "trailing-stop": "trailing stop",
 }
 export const closeReasonLabel = (r: CloseReason | null | undefined) => (r ? REASON_LABEL[r] : "—")
 
@@ -339,11 +525,101 @@ function closeEvent(t: PaperTrade): AutoEvent {
   return {
     at: t.closedAt ?? new Date().toISOString(), kind: "closed",
     text: `Fechou ${t.direction} ${t.symbol} ${t.timeframe ?? ""} por ${closeReasonLabel(t.closeReason)}: `
-      + `${(t.pnl ?? 0) >= 0 ? "+" : ""}${(t.pnl ?? 0).toFixed(2)} €${r != null ? ` (${r >= 0 ? "+" : ""}${r.toFixed(2)}R)` : ""} (paper)`,
+      + `${(t.pnl ?? 0) >= 0 ? "+" : ""}${(t.pnl ?? 0).toFixed(2)} €${r != null ? ` (${r >= 0 ? "+" : ""}${r.toFixed(2)}R)` : ""} (paper, custos simulados incluídos)`,
   }
 }
 
-/** Fecha posições auto com os ticks dados (SL/TP/invalidação/time-stop). */
+/**
+ * Gestão de uma posição auto num tick de preço real:
+ * 1) fecho total (SL/TP/invalidação/time-stop) — SL tem prioridade;
+ * 2) TP1 atingido com parcial possível: fecha 50% ao nível (limite),
+ *    SL do resto para breakeven, alvo passa a TP2;
+ * 3) a +1R: SL para breakeven e trailing a 1R atrás do melhor preço
+ *    observado (só aperta). Eventos só em marcos (BE, parcial, trailing
+ *    com salto ≥0.25R) para não encher alertas a cada poll.
+ * Mock/sem preço: não mexe em nada.
+ */
+export function manageAutoTrade(
+  t: PaperTrade, tick: PriceTick, now: Date,
+): { trade: PaperTrade; events: AutoEvent[] } {
+  if (!t.auto || t.closedAt || tick.symbol !== t.symbol) return { trade: t, events: [] }
+  if (tick.mock || tick.price == null || !Number.isFinite(tick.price)) return { trade: t, events: [] }
+  const price = tick.price
+  const buy = t.direction === "BUY"
+  const peak = t.peakPrice == null ? price
+    : buy ? Math.max(t.peakPrice, price) : Math.min(t.peakPrice, price)
+  const withPeak: PaperTrade = peak === t.peakPrice ? t : { ...t, peakPrice: peak }
+
+  const decision = evaluateAutoClose(withPeak, tick, now)
+  if (decision) {
+    const closed = closeTrade(withPeak, decision.exit, decision.reason, now)
+    return { trade: closed, events: [closeEvent(closed)] }
+  }
+
+  // Parcial no TP1 (evaluateAutoClose não fecha total neste caso).
+  if (canPartial(withPeak) && withPeak.takeProfit != null
+    && (buy ? price >= withPeak.takeProfit : price <= withPeak.takeProfit)) {
+    const partialLot = Math.max(0.01, Math.floor(withPeak.lot * PARTIAL_FRACTION * 100) / 100)
+    const fill = exitFill(withPeak.symbol, withPeak.direction, withPeak.takeProfit, "limit")
+    const realized = paperPnl({ ...withPeak, lot: partialLot }, fill)
+    const be = breakevenLevel(withPeak)
+    const stopLoss = buy ? Math.max(withPeak.stopLoss, be) : Math.min(withPeak.stopLoss, be)
+    const next: PaperTrade = {
+      ...withPeak,
+      lot: Math.round((withPeak.lot - partialLot) * 100) / 100,
+      partialTaken: true,
+      realizedPnl: Math.round(((withPeak.realizedPnl ?? 0) + realized) * 100) / 100,
+      takeProfit: withPeak.takeProfit2 ?? null,
+      stopLoss,
+      breakevenAt: withPeak.breakevenAt ?? now.toISOString(),
+      costsEur: Math.round(((withPeak.costsEur ?? 0)
+        + limitFillCost(withPeak.symbol) * CONTRACT_SIZE[withPeak.symbol] * partialLot) * 100) / 100,
+    }
+    return {
+      trade: next,
+      events: [{
+        at: now.toISOString(), kind: "partial",
+        text: `Parcial ${next.direction} ${next.symbol} ${next.timeframe ?? ""}: fechou ${partialLot} no TP1 `
+          + `(${realized >= 0 ? "+" : ""}${realized.toFixed(2)} € realizados), resto ${next.lot} com SL em breakeven `
+          + `e alvo TP2 ${next.takeProfit} (paper)`,
+      }],
+    }
+  }
+
+  // Breakeven a 1R + trailing a 1R atrás do peak observado.
+  const riskDist = initialRiskDistance(withPeak)
+  if (riskDist > 0) {
+    const favorable = dirSignOf(withPeak) * (price - withPeak.entry)
+    if (favorable >= BREAKEVEN_R * riskDist) {
+      const trail = peak - dirSignOf(withPeak) * TRAILING_R * riskDist
+      const be = breakevenLevel(withPeak)
+      const desired = buy ? Math.max(trail, be) : Math.min(trail, be)
+      const improves = buy ? desired > withPeak.stopLoss + 1e-9 : desired < withPeak.stopLoss - 1e-9
+      if (improves) {
+        const firstBe = !withPeak.breakevenAt
+        const jumpR = Math.abs(desired - withPeak.stopLoss) / riskDist
+        const next: PaperTrade = {
+          ...withPeak, stopLoss: Math.round(desired * 100000) / 100000,
+          breakevenAt: withPeak.breakevenAt ?? now.toISOString(),
+        }
+        const events: AutoEvent[] = []
+        if (firstBe) events.push({
+          at: now.toISOString(), kind: "breakeven",
+          text: `Breakeven ${next.direction} ${next.symbol} ${next.timeframe ?? ""}: +1R atingido, `
+            + `SL subiu para ${next.stopLoss} e passa a trailing a 1R do melhor preço (paper)`,
+        })
+        else if (jumpR >= 0.25) events.push({
+          at: now.toISOString(), kind: "trailing",
+          text: `Trailing ${next.direction} ${next.symbol} ${next.timeframe ?? ""}: SL apertou para ${next.stopLoss} (paper)`,
+        })
+        return { trade: next, events }
+      }
+    }
+  }
+  return { trade: withPeak, events: [] }
+}
+
+/** Gere posições auto com os ticks dados (fechos, parcial, BE/trailing). */
 export function runAutoCloses(
   trades: PaperTrade[], ticks: PriceTick[], now: Date,
 ): { trades: PaperTrade[]; events: AutoEvent[] } {
@@ -354,11 +630,9 @@ export function runAutoCloses(
     const candidates = ticks.filter((k) => k.symbol === t.symbol)
     const tick = candidates.find((k) => k.score != null) ?? candidates[0]
     if (!tick) return t
-    const decision = evaluateAutoClose(t, tick, now)
-    if (!decision) return t
-    const closed = closeTrade(t, decision.exit, decision.reason, now)
-    events.push(closeEvent(closed))
-    return closed
+    const managed = manageAutoTrade(t, tick, now)
+    events.push(...managed.events)
+    return managed.trade
   })
   return { trades: next, events }
 }
@@ -407,7 +681,8 @@ export function runAutoCycle(args: {
       events = [...events, {
         at: args.now.toISOString(), kind: "opened",
         text: `Abriu ${decision.trade.direction} ${decision.trade.symbol} ${decision.trade.timeframe} `
-          + `${decision.trade.lot} @ ${decision.trade.entry} · SL ${decision.trade.stopLoss} · TP ${decision.trade.takeProfit} `
+          + `${decision.trade.lot} @ ${decision.trade.entry} (fill c/ custos simulados; feed ${report.price}) · SL ${decision.trade.stopLoss} `
+          + `· TP1 ${decision.trade.takeProfit} (parcial 50%) · TP2 ${decision.trade.takeProfit2} · BE/trailing a 1R `
           + `· risco ${decision.trade.riskAmount?.toFixed(2)} € (paper, transição fresca score ${report.score}, confiança ${report.confidence})`,
       }]
     } else if (args.enabled) {
@@ -444,11 +719,9 @@ function runAutoClosesWithTf(
       score: sameTf ? report.score : null,
       verdict: sameTf ? report.verdict : null,
     }
-    const decision = evaluateAutoClose(t, tick, now)
-    if (!decision) return t
-    const closed = closeTrade(t, decision.exit, decision.reason, now)
-    events.push(closeEvent(closed))
-    return closed
+    const managed = manageAutoTrade(t, tick, now)
+    events.push(...managed.events)
+    return managed.trade
   })
   return { trades: next, events }
 }

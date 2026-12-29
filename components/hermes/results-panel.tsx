@@ -1,11 +1,12 @@
 "use client"
 
 import { useMemo, useState } from "react"
-import { paperPnl, type PaperTrade, type SymbolId } from "@/lib/cockpit"
-import { closeReasonLabel, rMultiple } from "@/lib/autopaper"
+import type { PaperTrade, SymbolId } from "@/lib/cockpit"
+import { closeReasonLabel, openPnl, rMultiple } from "@/lib/autopaper"
 import {
-  computeStats, equityCurve, filterTrades, profitFactorLabel,
-  statsBySymbol, statsByTimeframe, type GroupStats, type TradeFilter,
+  calibrationByScore, calibrationSummary, computeStats, equityCurve,
+  filterTrades, profitFactorLabel, statsBySymbol, statsByTimeframe,
+  type GroupStats, type TradeFilter,
 } from "@/lib/results"
 
 const fmt = (n: number | null | undefined, d = 2) =>
@@ -197,6 +198,36 @@ export function ResultsPanel({ trades, prices }: {
       </section>
 
       <section className={card}>
+        <h3 className="mb-1 text-[12px] font-black uppercase tracking-wide text-muted-foreground">
+          Calibração do score (resultados registados)
+        </h3>
+        <p className="text-[12.5px] text-muted-foreground">{calibrationSummary(scoped)}</p>
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full min-w-[640px] text-left text-[12.5px]">
+            <thead><tr className="text-muted-foreground">
+              <th className="py-1 pr-2">Bucket à entrada</th><th>Trades</th><th>Winrate</th>
+              <th>R médio</th><th>R total</th><th>Leitura</th>
+            </tr></thead>
+            <tbody>
+              {calibrationByScore(scoped).map((b) => (
+                <tr key={b.key} className="border-t border-border/50">
+                  <td className="py-1.5 pr-2 font-bold">{b.label}</td>
+                  <td>{b.stats.trades}{b.conclusive ? "" : " (amostra curta)"}</td>
+                  <td>{b.stats.winRate == null ? "—" : `${fmt(b.stats.winRate, 1)}%`}</td>
+                  <td className="font-mono">{b.stats.avgR == null ? "—" : `${signed(b.stats.avgR)}R`}</td>
+                  <td className={`font-mono ${pnlClass(b.stats.totalR)}`}>{signed(b.stats.totalR)}R</td>
+                  <td className="text-muted-foreground">{b.verdict}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="mt-1 text-[11.5px] text-muted-foreground">
+          Calibração lê os registos paper (com custos simulados); não ajusta limiares sozinha nem promete resultado.
+        </p>
+      </section>
+
+      <section className={card}>
         <h3 className="mb-2 text-[12px] font-black uppercase tracking-wide text-muted-foreground">
           Todas as trades ({rows.length})
         </h3>
@@ -211,7 +242,7 @@ export function ResultsPanel({ trades, prices }: {
             </thead>
             <tbody>
               {rows.map((t) => {
-                const live = !t.closedAt && prices[t.symbol] != null ? paperPnl(t, prices[t.symbol]!) : null
+                const live = !t.closedAt && prices[t.symbol] != null ? openPnl(t, prices[t.symbol]!) : null
                 const pnl = t.pnl ?? live
                 const r = rMultiple(t)
                 return (

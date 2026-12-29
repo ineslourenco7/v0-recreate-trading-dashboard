@@ -124,3 +124,55 @@ export function filterTrades(trades: PaperTrade[], f: TradeFilter): PaperTrade[]
     && (f.symbol === "all" || t.symbol === f.symbol)
     && (f.state === "all" || (f.state === "open" ? !t.closedAt : Boolean(t.closedAt))))
 }
+
+/* ---------------- Calibração do score (resultados reais paper) ---------------- */
+export interface ScoreBucket {
+  key: string
+  label: string
+  stats: TradeStats
+  /** Amostra chega para tirar conclusões? (>=30 fechados no bucket) */
+  conclusive: boolean
+  verdict: string
+}
+
+export const CALIBRATION_MIN_SAMPLE = 30
+
+/**
+ * Agrupa trades fechados pelo |score| à entrada para calibrar o limiar do
+ * auto (≥55) com resultados reais registados — nunca ajusta limiares
+ * sozinho. Bucket sem score registado (trades antigos/manuais) fica à
+ * parte. Abaixo de 30 trades/bucket o veredito é «amostra insuficiente».
+ */
+export function calibrationByScore(trades: PaperTrade[]): ScoreBucket[] {
+  const closed = closedTrades(trades)
+  const buckets: { key: string; label: string; test: (s: number | undefined) => boolean }[] = [
+    { key: "55-64", label: "|score| 55–64 (limiar do auto)", test: (s) => s != null && Math.abs(s) >= 55 && Math.abs(s) < 65 },
+    { key: "65-74", label: "|score| 65–74", test: (s) => s != null && Math.abs(s) >= 65 && Math.abs(s) < 75 },
+    { key: "75+", label: "|score| ≥ 75", test: (s) => s != null && Math.abs(s) >= 75 },
+    { key: "<55", label: "|score| < 55 / sem score (manual/antigo)", test: (s) => s == null || Math.abs(s) < 55 },
+  ]
+  return buckets.map(({ key, label, test }) => {
+    const stats = computeStats(closed.filter((t) => test(t.score)))
+    const conclusive = stats.trades >= CALIBRATION_MIN_SAMPLE
+    const verdict = stats.trades === 0
+      ? "Sem trades fechados neste bucket."
+      : !conclusive
+        ? `Amostra insuficiente (${stats.trades}/${CALIBRATION_MIN_SAMPLE}) — não mexer no limiar com isto.`
+        : (stats.avgR ?? 0) > 0
+          ? `Expectativa positiva registada (${stats.avgR}R/trade, n=${stats.trades}) — manter e continuar a registar.`
+          : `Expectativa não positiva registada (${stats.avgR}R/trade, n=${stats.trades}) — rever limiar/gates antes de confiar neste bucket.`
+    return { key, label, stats, conclusive, verdict }
+  })
+}
+
+/** Frase-resumo da calibração para a UI (honesta sobre amostra). */
+export function calibrationSummary(trades: PaperTrade[]): string {
+  const buckets = calibrationByScore(trades).filter((b) => b.key !== "<55")
+  const total = buckets.reduce((s, b) => s + b.stats.trades, 0)
+  if (total === 0)
+    return "Sem trades fechados com score ≥55 registado — calibração começa quando o auto fechar trades."
+  const conclusive = buckets.filter((b) => b.conclusive)
+  if (conclusive.length === 0)
+    return `${total} trade(s) fechado(s) com score ≥55, nenhum bucket com ${CALIBRATION_MIN_SAMPLE}+ — amostra insuficiente para calibrar o limiar; continuar a registar sem mexer nos gates.`
+  return `Buckets com amostra conclusiva: ${conclusive.map((b) => `${b.label} ${b.stats.avgR}R/trade (n=${b.stats.trades})`).join(" · ")}. Calibração é leitura dos registos, não promessa.`
+}

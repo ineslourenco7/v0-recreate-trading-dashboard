@@ -74,3 +74,24 @@ test("filtros TF/símbolo/estado", () => {
   assert.equal(filterTrades(sample, { timeframe: "5m", symbol: "XAUUSD", state: "open" }).length, 1)
   assert.equal(filterTrades(sample, { timeframe: "15m", symbol: "BTCUSD", state: "all" }).length, 0)
 })
+
+test("calibração por score: buckets, amostra insuficiente não conclui", async () => {
+  const { calibrationByScore, calibrationSummary } = await import("./results.ts")
+  const mk = (n: number, score: number, pnl: number) =>
+    Array.from({ length: n }, (_, i) => t({
+      id: `c${score}-${i}`, score, pnl,
+      closedAt: `2026-12-29T${String(10 + (i % 10)).padStart(2, "0")}:00:00Z`,
+    }))
+  const few = calibrationByScore([...mk(5, 60, 100), ...mk(2, 80, -100), t({ id: "old", score: undefined })])
+  assert.equal(few.find((b) => b.key === "55-64")?.stats.trades, 5)
+  assert.equal(few.find((b) => b.key === "55-64")?.conclusive, false)
+  assert.match(few.find((b) => b.key === "55-64")?.verdict ?? "", /Amostra insuficiente/)
+  assert.equal(few.find((b) => b.key === "<55")?.stats.trades, 1)
+  assert.match(calibrationSummary([...mk(5, 60, 100)]), /amostra insuficiente/)
+  assert.match(calibrationSummary([]), /Sem trades fechados/)
+  const many = calibrationByScore(mk(35, 70, 50))
+  const bucket = many.find((b) => b.key === "65-74")!
+  assert.equal(bucket.conclusive, true)
+  assert.match(bucket.verdict, /Expectativa positiva/)
+  assert.match(calibrationSummary(mk(35, 70, 50)), /conclusiva/)
+})
