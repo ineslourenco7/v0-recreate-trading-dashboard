@@ -1,33 +1,39 @@
-# v0-recreate-trading-dashboard
+# TradingRoom — Cockpit de Trading
 
-This is a [Next.js](https://nextjs.org) project bootstrapped with [v0](https://v0.app).
+Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
 
-## Built with v0
+## Estado atual: PAPER com feed real gratuito
+- **Veredito** BUY/SELL/WAIT/BLOCKED com razões (`/api/copilot/analyze?symbol=XAUUSD|BTCUSD`):
+  EMA9/21 + RSI14 (velas 15m) + variação 24h, limiar ±35.
+- **Feed**: BTC via Binance public BTCUSDT; ouro spot via Gold-API, tendência/RSI
+  via PAXGUSDT (proxy, assinalado na UI). Sem chave paga.
+- **Calendário**: feed semanal ForexFactory/FairEconomy (não-oficial); bloqueio
+  −30/+15 min em notícias USD de alto impacto. Calendário indisponível ⇒ WAIT;
+  feed indisponível ⇒ BLOCKED com mock assinalado. Mock nunca dá BUY/SELL.
+- **Risco**: calculadora de lote (XAUUSD 1 lote=100oz, BTCUSD 1 lote=1BTC —
+  confirmar no broker), risco/trade, limite diário, pausa após 2 losses,
+  R:R mínimo 1.5, checklist pré-trade obrigatória.
+- **Paper trading**: abrir/fechar ao preço do feed, PnL de sessão/dia e
+  histórico em localStorage (neste browser). **Sem MT5 real, sem execução.**
+- Painéis secundários antigos continuam demo/mock assinalados; não alimentam
+  o veredito nem performance inventada.
 
-This repository is linked to a [v0](https://v0.app) project. You can continue developing by visiting the link below -- start new chats to make changes, and v0 will push commits directly to this repo. Every merge to `main` will automatically deploy.
+## Módulos
+Cockpit · Market Score · Liquidez · Manipulação · Setups · Mentor · Diário · Performance
 
-[Continue working on v0 →](https://v0.app/chat/projects/prj_azzlQANj9iQqyNrdgHiah1egsGHR)
-
-## Getting Started
-
-First, run the development server:
-
+## Correr
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
+npm install
+npm run dev     # desenvolvimento
+npm test        # lógica veredito/risco/paper
+npm run build   # produção
+npm run lint
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Próximos passos
+1. Diário/paper em base de dados (multi-dispositivo) e performance do diário real.
+2. Alertas no telemóvel (preço/zona/notícia).
+3. Só depois, MT5 real controlado (Empresa Portugal), confirmação dupla + emergency close.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-## Learn More
-
-To learn more, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-- [v0 Documentation](https://v0.app/docs) - learn about v0 and how to use it.
+# Palpites (auditoria 2026-12-29)
+Ver AUDIT.md

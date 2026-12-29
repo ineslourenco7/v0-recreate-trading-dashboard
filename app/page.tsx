@@ -4,15 +4,13 @@ import { MarketScorePanel } from "@/components/hermes/market-score-panel"
 import { ManipulationPanel } from "@/components/hermes/manipulation-panel"
 import { LiquidityPanel } from "@/components/hermes/liquidity-panel"
 import { NewsPanel } from "@/components/hermes/news-panel"
-import { GlobalMapPanel } from "@/components/hermes/global-map-panel"
 import { ChartPanel } from "@/components/hermes/chart-panel"
 import { MentorPanel } from "@/components/hermes/mentor-panel"
 import { ScenarioPanel } from "@/components/hermes/scenario-panel"
 import { DiaryPanel } from "@/components/hermes/diary-panel"
 import { TopSetupsPanel } from "@/components/hermes/top-setups-panel"
-import { CopyTradingPanel } from "@/components/hermes/copy-trading-panel"
 import { PerformancePanel } from "@/components/hermes/performance-panel"
-import { TradingRoomBar } from "@/components/hermes/trading-room-bar"
+import { CockpitLive } from "@/components/hermes/cockpit-live"
 
 export default function CockpitPage() {
   return (
@@ -31,7 +29,7 @@ export default function CockpitPage() {
             <h1 className="text-lg font-bold tracking-wide text-balance">
               COCKPIT <span className="text-muted-foreground">· CENTRO DE GUERRA</span>
             </h1>
-            <p className="text-[12px] text-muted-foreground">Visão global do mercado em tempo real</p>
+            <p className="text-[12px] text-muted-foreground">Feed real gratuito XAUUSD/BTCUSD · paper trading · sem MT5 ligado</p>
           </div>
 
           {/*
@@ -46,6 +44,8 @@ export default function CockpitPage() {
             • center (7): top stat row + chart
             • right rail (3): global map + mentor
           */}
+          <CockpitLive />
+
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-12">
             {/* Left rail */}
             <div className="flex flex-col gap-3 xl:col-span-2">
@@ -67,7 +67,6 @@ export default function CockpitPage() {
 
             {/* Right rail */}
             <div className="flex flex-col gap-3 lg:col-span-2 xl:col-span-3">
-              <GlobalMapPanel />
               <MentorPanel />
             </div>
           </div>
@@ -78,20 +77,14 @@ export default function CockpitPage() {
             • performance aligns to the right 3 columns (mirrors the original)
           */}
           <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 lg:col-span-9">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 lg:col-span-9">
               <ScenarioPanel />
               <DiaryPanel />
               <TopSetupsPanel />
-              <CopyTradingPanel />
             </div>
             <div className="lg:col-span-3">
               <PerformancePanel />
             </div>
-          </div>
-
-          {/* Trading room bar */}
-          <div className="mt-3">
-            <TradingRoomBar />
           </div>
         </main>
       </div>

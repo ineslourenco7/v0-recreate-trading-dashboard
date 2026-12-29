@@ -61,7 +61,7 @@ export function ScenarioPanel() {
             {data?.symbol ?? "BTCUSD"} <ChevronDown className="h-4 w-4 text-muted-foreground" />
           </button>
           <p className="mt-1 text-[11px] text-muted-foreground">
-            {data ? `Analisando cenários — actualizado ${new Date(data.updated_at ?? Date.now()).toLocaleTimeString()}` : "Sem dados"}
+            {data ? `Analisando cenários — actualizado ${new Date(data.updated_at).toLocaleTimeString()}` : "Sem dados"}
           </p>
 
           <div className="mt-3 flex items-center gap-4">

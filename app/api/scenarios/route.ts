@@ -1,5 +1,5 @@
 export async function GET() {
-  return Response.json({
+  return Response.json({ mock: true, source: "demo-fallback",
     symbol: "BTCUSD",
     probability_up: 62,
     probability_down: 38,

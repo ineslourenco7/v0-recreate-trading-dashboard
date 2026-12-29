@@ -34,7 +34,7 @@ export default function PerformancePage() {
       const saved = localStorage.getItem(JOURNAL_STORAGE_KEY)
       if (!saved) return
       const parsed = JSON.parse(saved) as JournalEntry[]
-      if (Array.isArray(parsed)) setEntries(parsed)
+      if (Array.isArray(parsed)) setEntries(parsed) // eslint-disable-line react-hooks/set-state-in-effect -- hydrate from localStorage after mount
     } catch {
       setEntries([])
     }

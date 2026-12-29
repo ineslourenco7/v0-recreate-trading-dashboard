@@ -11,7 +11,7 @@ export async function GET() {
     if (!res.ok) throw new Error(await res.text().catch(() => "HTTP"))
     return Response.json(await res.json())
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       symbol: "BTCUSD",
       above: 68250,
       below: 66800,

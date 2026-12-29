@@ -12,7 +12,7 @@ export async function GET() {
     }
     return Response.json(await res.json())
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       items: [
         { event: "CPI m/m (MoM)", impact: "ALTO", time: "14:30" },
         { event: "Fed Chair Powell", impact: "ALTO", time: "19:00" },

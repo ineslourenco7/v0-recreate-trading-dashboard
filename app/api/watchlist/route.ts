@@ -18,7 +18,7 @@ const items: WatchItem[] = [
 ]
 
 export async function GET() {
-  return NextResponse.json({ items, updated_at: new Date().toISOString() })
+  return NextResponse.json({ mock: true, source: "demo-fallback", items, updated_at: new Date().toISOString() })
 }
 
 export async function POST(request: Request) {
@@ -29,7 +29,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Symbol is required" }, { status: 400 })
   }
 
-  return NextResponse.json({
+  return NextResponse.json({ mock: true, source: "demo-fallback",
     ok: true,
     item: {
       symbol,

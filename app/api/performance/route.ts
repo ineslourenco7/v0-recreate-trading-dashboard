@@ -11,7 +11,7 @@ export async function GET() {
       throw new Error(body?.detail || `HTTP ${res.status}`)
     }
     const data = await res.json()
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       net_profit: data?.net_profit ?? data?.profit ?? 2352.54,
       win_rate: data?.win_rate ?? 0.624,
       profit_factor: data?.profit_factor ?? 1.85,
@@ -19,7 +19,7 @@ export async function GET() {
       updated_at: new Date().toISOString(),
     })
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       net_profit: 2352.54,
       win_rate: 0.624,
       profit_factor: 1.85,

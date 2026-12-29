@@ -2,6 +2,7 @@ import { Analytics } from '@vercel/analytics/next'
 import type { Metadata } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
 import './globals.css'
+import { MobileNav } from '@/components/hermes/mobile-nav'
 
 const geistSans = Geist({ variable: '--font-geist-sans', subsets: ['latin'] })
 const geistMono = Geist_Mono({
@@ -12,8 +13,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: 'HERMES — Trading Ecosystem',
   description:
-    'HERMES Cockpit — centro de guerra. Visão global do mercado em tempo real: manipulação, liquidez, notícias de impacto e copy trading.',
-  generator: 'v0.app',
+    'HERMES Cockpit — centro de guerra. Cockpit de trading em modo demonstração: score, liquidez, manipulação, setups, mentor, diário e performance.',
   icons: {
     icon: [
       {
@@ -44,7 +44,8 @@ export default function RootLayout({
       className={`dark bg-background ${geistSans.variable} ${geistMono.variable}`}
     >
       <body className="font-sans antialiased">
-        {children}
+        <div className="pb-16 lg:pb-0">{children}</div>
+        <MobileNav />
         {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
     </html>

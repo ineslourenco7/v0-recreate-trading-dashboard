@@ -48,7 +48,7 @@ export default function JournalPage() {
       const saved = window.localStorage.getItem(STORAGE_KEY)
       if (saved) {
         const parsed = JSON.parse(saved) as JournalEntry[]
-        if (Array.isArray(parsed)) setEntries(parsed)
+        if (Array.isArray(parsed)) setEntries(parsed) // eslint-disable-line react-hooks/set-state-in-effect -- hydrate from localStorage after mount
       }
     } catch {
       setStatus("Não foi possível carregar o diário local")
@@ -59,7 +59,7 @@ export default function JournalPage() {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(entries))
     } catch {
-      setStatus("Não foi possível guardar no histórico local")
+      setStatus("Não foi possível guardar no histórico local") // eslint-disable-line react-hooks/set-state-in-effect -- report storage failure
     }
   }, [entries])
 

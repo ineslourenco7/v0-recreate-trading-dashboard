@@ -12,7 +12,7 @@ export async function GET() {
     }
     return Response.json(await res.json())
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       score: 69,
       emotional_risk: 0.31,
       revenge_risk: 0.32,
