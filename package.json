@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "node --test lib/cockpit.test.ts"
+    "test": "node --test lib/cockpit.test.ts lib/signals.test.ts"
   },
   "dependencies": {
     "@vercel/analytics": "1.6.1",

@@ -1,50 +1,74 @@
 import type { CalendarState, FeedSnapshot, SymbolId } from "./cockpit"
+import type { Candle } from "./indicators"
+import { TIMEFRAMES, type SignalInput, type Timeframe } from "./signals"
 
 const BINANCE = "https://data-api.binance.vision/api/v3"
 const MOCK_CLOSES = Array.from({ length: 60 }, (_, i) => 100 + Math.sin(i / 5) * 2)
+const PAIR: Record<SymbolId, string> = { BTCUSD: "BTCUSDT", XAUUSD: "PAXGUSDT" }
 
-async function getJson(url: string, timeoutMs = 8000): Promise<unknown> {
+async function getJson(url: string, timeoutMs = 9000): Promise<unknown> {
   const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(timeoutMs), headers: { accept: "application/json" } })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json()
 }
 
-function mockFeed(symbol: SymbolId, why: string): FeedSnapshot {
-  return {
-    symbol, price: null, change24hPct: null, closes: MOCK_CLOSES, mock: true,
-    source: "mock-fallback", updatedAt: new Date().toISOString(),
-    note: `Feed real indisponível (${why}). Valores mock — não operar.`,
-  }
+async function klines(pair: string, interval: string, limit = 220): Promise<Candle[]> {
+  const raw = (await getJson(`${BINANCE}/klines?symbol=${pair}&interval=${interval}&limit=${limit}`)) as unknown[][]
+  return raw.map((k) => ({ t: Number(k[0]), o: Number(k[1]), h: Number(k[2]), l: Number(k[3]), c: Number(k[4]), v: Number(k[5]) }))
 }
 
 export async function fetchFeed(symbol: SymbolId): Promise<FeedSnapshot> {
+  const multi = await fetchSignalInput(symbol)
+  const closes15 = (multi.candlesByTf["15m"] ?? []).map((c) => c.c).slice(-60)
+  return {
+    symbol, price: multi.price, change24hPct: multi.change24hPct,
+    closes: closes15.length ? closes15 : MOCK_CLOSES,
+    mock: multi.mock, source: multi.source, updatedAt: new Date().toISOString(), note: multi.note,
+  }
+}
+
+/** Feed multi-timeframe gratuito: Binance (BTC/PAXG) + spot ouro Gold-API + correlações. */
+export async function fetchSignalInput(symbol: SymbolId): Promise<SignalInput> {
   try {
-    if (symbol === "BTCUSD") {
-      const [ticker, klines] = await Promise.all([
-        getJson(`${BINANCE}/ticker/24hr?symbol=BTCUSDT`) as Promise<{ lastPrice: string; priceChangePercent: string }>,
-        getJson(`${BINANCE}/klines?symbol=BTCUSDT&interval=15m&limit=60`) as Promise<unknown[][]>,
-      ])
-      return {
-        symbol, price: Number(ticker.lastPrice), change24hPct: Number(ticker.priceChangePercent),
-        closes: klines.map((k) => Number(k[4])), mock: false,
-        source: "Binance public BTCUSDT (proxy BTCUSD)", updatedAt: new Date().toISOString(),
-      }
-    }
-    const [gold, ticker, klines] = await Promise.all([
-      getJson("https://api.gold-api.com/price/XAU") as Promise<{ price: number; updatedAt: string }>,
-      getJson(`${BINANCE}/ticker/24hr?symbol=PAXGUSDT`) as Promise<{ priceChangePercent: string }>,
-      getJson(`${BINANCE}/klines?symbol=PAXGUSDT&interval=15m&limit=60`) as Promise<unknown[][]>,
+    const pair = PAIR[symbol]
+    const other: SymbolId = symbol === "BTCUSD" ? "XAUUSD" : "BTCUSD"
+    const [ticker, gold, other1h, eur1h, ...tfCandles] = await Promise.all([
+      getJson(`${BINANCE}/ticker/24hr?symbol=${pair}`) as Promise<{ lastPrice: string; priceChangePercent: string }>,
+      symbol === "XAUUSD"
+        ? (getJson("https://api.gold-api.com/price/XAU") as Promise<{ price: number }>)
+        : Promise.resolve(null),
+      klines(PAIR[other], "1h", 160).catch(() => [] as Candle[]),
+      klines("EURUSDT", "1h", 160).catch(() => [] as Candle[]),
+      ...TIMEFRAMES.map((tf) => klines(pair, tf, 220)),
     ])
+    const candlesByTf: Partial<Record<Timeframe, Candle[]>> = {}
+    TIMEFRAMES.forEach((tf, i) => { candlesByTf[tf] = tfCandles[i] })
+    const price = symbol === "XAUUSD" && gold ? Number(gold.price) : Number(ticker.lastPrice)
+    const mine1h = candlesByTf["1h"] ?? []
     return {
-      symbol, price: Number(gold.price), change24hPct: Number(ticker.priceChangePercent),
-      closes: klines.map((k) => Number(k[4])), mock: false,
-      source: "Gold-API spot XAU + Binance PAXGUSDT (tendência proxy)",
-      updatedAt: gold.updatedAt ?? new Date().toISOString(),
-      note: "Preço spot real; tendência/RSI via PAXG (ouro tokenizado), não é o feed do broker.",
+      symbol, price, change24hPct: Number(ticker.priceChangePercent), candlesByTf, mock: false,
+      source: symbol === "XAUUSD"
+        ? "Gold-API spot XAU + Binance PAXGUSDT multi-TF (proxy assinalado)"
+        : "Binance public BTCUSDT multi-TF (proxy BTCUSD)",
+      note: symbol === "XAUUSD"
+        ? "Preço spot real; velas/indicadores via PAXG (ouro tokenizado), não é o feed do broker — níveis podem divergir alguns dólares."
+        : "BTCUSDT Binance como proxy de BTCUSD; spread do broker não incluído.",
+      correlations: [
+        { label: symbol === "BTCUSD" ? "BTC × Ouro (PAXG)" : "Ouro (PAXG) × BTC", a: mine1h, b: other1h, note: "Retornos 1h, ~160 velas. Correlação ≠ causa." },
+        { label: "× Dólar (proxy inverso EURUSDT)", a: mine1h, b: eur1h, note: "Sem DXY gratuito fiável: EURUSDT sobe quando o dólar cai. Correlação positiva aqui ≈ dólar fraco a acompanhar." },
+      ],
     }
   } catch (e) {
-    return mockFeed(symbol, e instanceof Error ? e.message : "erro")
+    return {
+      symbol, price: null, change24hPct: null, candlesByTf: {}, mock: true,
+      source: "mock-fallback",
+      note: `Feed real indisponível (${e instanceof Error ? e.message : "erro"}). Mock — não operar.`,
+    }
   }
+}
+
+export async function fetchBacktestCandles(symbol: SymbolId, tf: Timeframe): Promise<Candle[]> {
+  return klines(PAIR[symbol], tf, 1000)
 }
 
 interface FfEvent { title: string; country: string; date: string; impact: string }

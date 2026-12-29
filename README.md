@@ -2,9 +2,18 @@
 
 Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
 
-## Estado atual: PAPER com feed real gratuito
-- **Veredito** BUY/SELL/WAIT/BLOCKED com razões (`/api/copilot/analyze?symbol=XAUUSD|BTCUSD`):
-  EMA9/21 + RSI14 (velas 15m) + variação 24h, limiar ±35.
+## Estado atual: PAPER com feed real gratuito e sinais multi-timeframe
+- **Veredito** BUY/SELL/WAIT/BLOCKED (`/api/copilot/analyze?symbol=XAUUSD|BTCUSD`):
+  seletor de TF principal 1m/5m/15m/30m/1h/4h/1d (persistido; recalcula gráfico, indicadores, veredito e entrada/SL/TP; TF principal = 50% do score) + confluência dos 7 TFs visível, score ponderado transparente
+  (EMA 9/21/50 30% · estrutura HH/HL-LH/LL 20% · RSI/MACD 20% · ADX/DI 10% ·
+  Bollinger/VWAP 10% · liquidez/sweeps 10%), limiar ±32 com ≥3 TFs alinhados,
+  confiança = concordância (não probabilidade de ganho), plano entrada/SL/TP1/TP2/R:R
+  por ATR+níveis S/R e invalidação explícita. Sessões, regime de volatilidade (ATR)
+  e correlações BTC×ouro e ×dólar (proxy inverso EURUSDT; sem DXY gratuito fiável).
+- **Gráfico** candlestick SVG próprio interativo (crosshair OHLC, EMA/Bollinger/VWAP/S-R/volume),
+  heatmap TF×indicador, gauges, sparklines. Secções: Cockpit/Gráficos/Sinais/Risco/Paper/Journal.
+- **Backtest** (`/api/backtest?symbol=&tf=`): replay do score sobre ~1000 velas do proxy,
+  SL 1.2×ATR/TP 1.8R, sem custos — calibrar, não prometer.
 - **Feed**: BTC via Binance public BTCUSDT; ouro spot via Gold-API, tendência/RSI
   via PAXGUSDT (proxy, assinalado na UI). Sem chave paga.
 - **Calendário**: feed semanal ForexFactory/FairEconomy (não-oficial); bloqueio

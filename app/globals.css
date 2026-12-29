@@ -47,29 +47,29 @@
  * Palette: near-black navy background, subtle panels, emerald (bull) + red (bear) accents.
  */
 :root {
-  --background: oklch(0.16 0.012 250);
-  --foreground: oklch(0.94 0.005 250);
+  --background: oklch(0.17 0.004 260);
+  --foreground: oklch(0.94 0.003 260);
 
-  --card: oklch(0.2 0.013 252);
-  --card-foreground: oklch(0.94 0.005 250);
+  --card: oklch(0.21 0.005 260);
+  --card-foreground: oklch(0.94 0.003 260);
 
-  --panel: oklch(0.21 0.014 252);
-  --panel-2: oklch(0.25 0.015 252);
+  --panel: oklch(0.22 0.005 260);
+  --panel-2: oklch(0.26 0.006 260);
 
-  --popover: oklch(0.21 0.014 252);
-  --popover-foreground: oklch(0.94 0.005 250);
+  --popover: oklch(0.22 0.005 260);
+  --popover-foreground: oklch(0.94 0.003 260);
 
   --primary: oklch(0.72 0.17 152);
-  --primary-foreground: oklch(0.16 0.012 250);
+  --primary-foreground: oklch(0.17 0.004 260);
 
-  --secondary: oklch(0.27 0.015 252);
-  --secondary-foreground: oklch(0.94 0.005 250);
+  --secondary: oklch(0.28 0.006 260);
+  --secondary-foreground: oklch(0.94 0.003 260);
 
-  --muted: oklch(0.27 0.015 252);
-  --muted-foreground: oklch(0.66 0.012 252);
+  --muted: oklch(0.28 0.006 260);
+  --muted-foreground: oklch(0.68 0.008 260);
 
-  --accent: oklch(0.27 0.02 252);
-  --accent-foreground: oklch(0.94 0.005 250);
+  --accent: oklch(0.28 0.01 220);
+  --accent-foreground: oklch(0.94 0.003 260);
 
   --destructive: oklch(0.62 0.2 22);
   --destructive-foreground: oklch(0.97 0.005 250);
@@ -78,9 +78,10 @@
   --bull: oklch(0.74 0.17 152);
   --bear: oklch(0.63 0.21 22);
   --warn: oklch(0.78 0.15 75);
+  --cyan: oklch(0.78 0.13 210);
 
-  --border: oklch(0.3 0.014 252 / 60%);
-  --input: oklch(0.3 0.014 252 / 70%);
+  --border: oklch(0.32 0.006 260 / 60%);
+  --input: oklch(0.32 0.006 260 / 70%);
   --ring: oklch(0.72 0.17 152 / 60%);
 
   --radius: 0.75rem;
@@ -136,4 +137,13 @@
 }
 .animate-pulse-ring {
   animation: pulse-ring 2.4s ease-out infinite;
+}
+
+/* Motion discreto do cockpit */
+@keyframes rise-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.animate-in { animation: rise-in .45s ease both; }
+main section { animation: rise-in .4s ease both; }
+@media (prefers-reduced-motion: reduce) {
+  .animate-in, main section { animation: none; }
+  * { transition-duration: 0.01ms !important; }
 }
