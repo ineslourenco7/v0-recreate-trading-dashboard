@@ -43,8 +43,17 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
 - **Risco**: calculadora de lote (XAUUSD 1 lote=100oz, BTCUSD 1 lote=1BTC,
   US100/US30 1 lote=1 unidade do índice, 1 ponto=1 $/lote — confirmar na
   especificação do símbolo no broker, índices variam por broker),
-  risco/trade, limite diário, pausa após 2 losses,
-  R:R mínimo 1.5, checklist pré-trade obrigatória.
+  risco/trade (2% da equity), **piso diário fixo = banca de início do
+  dia × 0,94** (reset Europe/Lisbon; subir intradia não sobe o piso —
+  início 1.000 € → piso 940 € todo o dia mesmo subindo a 1.100 €; hoje/
+  migração banca 1.023,50 € → piso 962,09 €), pausa após 2 losses,
+  R:R mínimo 1.5, checklist pré-trade obrigatória. Sem outro limite de
+  perda e sem limite de lucro/TP diário: equity ≤ piso bloqueia novas
+  entradas auto/manual nesse dia; posições abertas continuam vigiadas
+  (SL/TP/breakeven/trailing). Equity = banca base + PnL fechado desde a
+  base (legado anterior à base não duplica; pré-base fechado depois
+  escala para a banca base); banca de início do dia é a equity da
+  primeira observação do dia, persistida em localStorage com o dia.
 - **Paper trading**: abrir/fechar com fills adversos de spread/slippage
   **simulados** (`lib/execution.ts`: XAU spread 0.35 + slippage 0.10/fill de
   mercado; BTC 25 + 10; US100 2 + 1 pt, US30 4 + 2 pts — pressupostos, não
@@ -73,7 +82,7 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   **Exposição**: máx. 1 posição por símbolo+TF (até 12 auto: 4 símbolos ×
   3 TFs; prioridade 15m→5m→1m e XAU/BTC antes dos índices), nunca direções
   opostas no
-  mesmo símbolo, cap agregado ≤ min(limite diário, 4× risco/trade) e cap por
+  mesmo símbolo, cap agregado ≤ 4× risco/trade e cap por
   símbolo ≤ 2× risco/trade contando trades manuais (prioridade 15m→5m→1m,
   cooldown de 1 vela após fecho no mesmo símbolo+TF); se o cap restante for
   menor que o risco pretendido, o lote é reduzido para caber em vez de
@@ -86,18 +95,22 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   registando PnL (com parcial e custos), R e motivo no journal/CSV.
   **Alertas** de abertura/fecho/parcial/breakeven na página (banner dispensável)
   e notificação do browser opcional (permissão pedida por botão; só com a
-  página aberta, sem push). Pausa após 2 losses seguidos e no limite diário
-  (retoma no dia seguinte). Mock nunca abre nem fecha/gere. Desligar trava
-  aberturas; gestão continua. Estado (toggle, saldo/risco, trades, eventos,
+  página aberta, sem push). Pausa após 2 losses seguidos (retoma no dia
+  seguinte) e piso diário fixo (início do dia × 0,94, reset
+  Europe/Lisbon) bloqueiam novas entradas nos 4 símbolos; gestão de
+  abertas continua. Mock nunca abre nem fecha/gere. Desligar trava
+  aberturas; gestão continua. Estado (toggle, banca base/risco/piso diário, trades, eventos,
   alertas, último veredito por símbolo+TF) em localStorage — só corre com a
   página aberta; checklist é por sessão. Motor puro em `lib/autopaper.ts`.
 - **Relatórios Diário/Semanal/Registo completo** (secção Resultados,
   `lib/reports.ts`): resultado de hoje e de cada dia, balanço de cada semana
   ISO (seg–dom) e registo de todas as trades — dias/semanas em
   Europe/Lisbon pelo fecho. **Defaults atuais (2026-12-30): banca paper
-  1.023,50 €, risco 2%/trade (~20,47 €) e limite diário ~40 €
-  (3,9082% da banca)**, migrados uma vez do perfil anterior
-  (banca 1.000 € / risco 1%); depois disso, alterações manuais persistem.
+  1.023,50 €, risco 2%/trade da equity (~20,47 €) e piso diário fixo
+  hoje de 962,09 € (1.023,50 × 0,94)**, migrados uma vez do perfil
+  anterior; depois disso, alterações manuais persistem (mudar a banca
+  base na UI reinicia âncora e piso de hoje). UI mostra equity, banca
+  de início do dia, piso, distância ao piso e queda desde o início.
   **PnL normalizado para banca de referência de 1000 €** (trades novos registam a banca à entrada;
   trades antigos da escala 10000 dividem por 10 e ficam assinalados
   «legado», com bruto e normalizado lado a lado no registo/exports; R não

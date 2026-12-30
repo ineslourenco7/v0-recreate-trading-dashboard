@@ -9,7 +9,13 @@ import type { CalendarState, PaperTrade } from "./cockpit.ts"
 
 const calOk: CalendarState = { available: true, blocked: false, nextEvent: null, minutesToNext: null, source: "test" }
 const now = new Date("2026-12-29T10:00:00Z")
-const settings: AutoRiskSettings = { balance: 10000, riskPct: 1, dailyLimitPct: 3 }
+const settings: AutoRiskSettings = {
+  balance: 10000, riskPct: 1,
+  drawdown: {
+    baseEquityEur: 10000, baseAt: "2026-12-29T00:00:00Z",
+    day: "2026-12-29", dayStartEquityEur: 10000, // piso do dia: 9400
+  },
+}
 
 // Relatório forte em transição fresca: score 62, confiança 80, 5/7 TFs,
 // RSI 58, sinal da vela 15m fechada às 10:00 (anterior: WAIT às 09:45).
@@ -127,11 +133,80 @@ test("pausa após 2 losses hoje; retoma no dia seguinte", () => {
   assert.equal(lossPause(withWin, now), false)
 })
 
-test("limite diário atingido bloqueia abertura", () => {
-  const big = [closedLoss("a", "2026-12-29T08:00:00Z", -300)] // 3% de 10000
+test("sem limite fixo: perder 3% num dia não bloqueia (piso é -6% do início)", () => {
+  const big = [closedLoss("a", "2026-12-29T08:00:00Z", -300)] // equity 9700 > piso 9400
   const d = evaluateAutoOpen(openArgs({ trades: big }))
+  assert.ok(d.trade, d.reasons.join(" "))
+})
+
+test("piso diário fixo: equity ≤94% do início do dia bloqueia auto", () => {
+  const atFloor = [closedLoss("a", "2026-12-29T08:00:00Z", -600)] // equity 9400 = piso
+  const d = evaluateAutoOpen(openArgs({ trades: atFloor }))
   assert.equal(d.trade, null)
-  assert.match(d.reasons.join(" "), /Limite diário/)
+  assert.match(d.reasons.join(" "), /Piso diário atingido/)
+  // 1 cêntimo acima do piso já pode abrir (sem outro limite).
+  const above = [closedLoss("a", "2026-12-29T08:00:00Z", -599.99)]
+  assert.ok(evaluateAutoOpen(openArgs({ trades: above })).trade)
+  // Lucro intradia não sobe o piso: +1000 depois -1600 ⇒ equity 9400
+  // bloqueia pelo piso fixo; +1000 depois -1000 ⇒ 10000 abre, apesar da
+  // queda de 1000 desde o máximo intradia (sem trailing).
+  const win = trade({ id: "w", closedAt: "2026-12-29T07:00:00Z", exit: 3618, pnl: 1000 })
+  assert.ok(evaluateAutoOpen(openArgs({
+    trades: [win, closedLoss("a", "2026-12-29T08:00:00Z", -1000)],
+  })).trade)
+})
+
+test("piso bloqueado: abertas continuam vigiadas (SL fecha, trailing aperta)", () => {
+  const sunk = closedLoss("sunk", "2026-12-29T08:00:00Z", -700) // equity 9300 ≤ 9400
+  // SL da posição aberta fecha mesmo bloqueado; nenhuma entrada nova.
+  const slCycle = runAutoCycle({
+    enabled: true, reports: [report({ price: 3589, verdict: "WAIT", plan: null, score: -5 })],
+    checklistOk: true, settings, trades: [trade(), sunk], now, newId: () => "n1",
+    signalStates: baselines([report()]),
+  })
+  assert.equal(slCycle.trades.find((t) => t.id === "x")?.closeReason, "SL")
+  assert.equal(slCycle.trades.filter((t) => !t.closedAt).length, 0)
+  assert.match(slCycle.blockReasons.join(" "), /Piso diário/)
+  // Trailing/BE também gere mesmo bloqueado (+1.5R ⇒ SL aperta p/ 3605).
+  const trailCycle = runAutoCycle({
+    enabled: true, reports: [report({ price: 3615, verdict: "WAIT", plan: null, score: 5 })],
+    checklistOk: true, settings,
+    trades: [trade({ takeProfit2: 3625, initialStopLoss: 3590, originalLot: 0.1 }), sunk],
+    now, newId: () => "n2", signalStates: baselines([report()]),
+  })
+  const managed = trailCycle.trades.find((t) => t.id === "x")!
+  assert.equal(managed.closedAt, null)
+  assert.equal(managed.stopLoss, 3605)
+  assert.equal(trailCycle.drawdownStatus.blocked, true)
+})
+
+test("piso bloqueia os 4 símbolos; lucro grande não tem limite/TP diário", () => {
+  const sunk = [closedLoss("sunk", "2026-12-29T08:00:00Z", -700)]
+  for (const symbol of ["XAUUSD", "BTCUSD", "US100", "US30"] as const) {
+    const d = evaluateAutoOpen(openArgs({ report: report({ symbol }), trades: sunk }))
+    assert.equal(d.trade, null, symbol)
+    assert.match(d.reasons.join(" "), /Piso diário/, symbol)
+  }
+  // +2000 fechados hoje: sem teto de lucro diário, continua a abrir.
+  const win = trade({ id: "w", closedAt: "2026-12-29T08:00:00Z", exit: 3618, pnl: 2000 })
+  assert.ok(evaluateAutoOpen(openArgs({ trades: [win] })).trade)
+})
+
+test("reset Lisbon no ciclo: dia seguinte desbloqueia com novo piso", () => {
+  const sunk = closedLoss("sunk", "2026-12-29T08:00:00Z", -700) // equity 9300
+  const tomorrow = new Date("2026-12-30T10:00:00Z")
+  const r = runAutoCycle({
+    enabled: true, checklistOk: true, settings, trades: [sunk], now: tomorrow,
+    reports: [report({ updatedAt: tomorrow.toISOString(), closedCandleAt: tomorrow.getTime() })],
+    newId: () => "n3",
+    signalStates: { "XAUUSD:15m": prevWait("15m", tomorrow) },
+  })
+  // Novo dia: banca de início = equity 9300, piso 8742 — pode abrir.
+  assert.equal(r.drawdown.day, "2026-12-30")
+  assert.equal(r.drawdown.dayStartEquityEur, 9300)
+  assert.equal(r.drawdownStatus.floorEur, 8742)
+  assert.equal(r.drawdownStatus.blocked, false)
+  assert.equal(r.trades.filter((t) => !t.closedAt).length, 1)
 })
 
 test("cooldown após fecho auto no mesmo símbolo+TF", () => {
@@ -191,7 +266,7 @@ test("ciclo: fecha SL, regista PnL/R/journal e não reabre no mesmo ciclo", () =
   assert.match(r.events[0].text, /stop loss/)
 })
 
-test("ciclo: abre nos dois símbolos, respeita pausa/limite após fechos", () => {
+test("ciclo: abre nos dois símbolos; desligado não abre mas gere fechos", () => {
   const btc = report({
     symbol: "BTCUSD", price: 100000, score: -62, verdict: "SELL", rsi: 42,
     plan: {
@@ -230,13 +305,11 @@ test("segue 1m/5m/15m × XAU/BTC: caps agregado/símbolo travam exposição dupl
         }))
     }
   }
-  // Mesmo com limite diário largo, caps agregado (4×1%) e por símbolo
-  // (2×1%) travam em 4 posições: 1m/5m/15m do mesmo símbolo não duplicam
-  // exposição ao tamanho inteiro.
-  const wide = { balance: 10000, riskPct: 1, dailyLimitPct: 10 }
+  // Caps agregado (4×1%) e por símbolo (2×1%), sem teto diário, travam
+  // em 4 posições: 1m/5m/15m do mesmo símbolo não duplicam exposição.
   let i = 0
   const r = runAutoCycle({
-    enabled: true, reports, checklistOk: true, settings: wide,
+    enabled: true, reports, checklistOk: true, settings,
     trades: [], now, newId: () => `s${++i}`, signalStates: baselines(reports),
   })
   assert.equal(r.trades.filter((t) => !t.closedAt).length, 4)
@@ -244,16 +317,10 @@ test("segue 1m/5m/15m × XAU/BTC: caps agregado/símbolo travam exposição dupl
   assert.equal(slots.size, 4)
   // Segundo ciclo igual não duplica slots
   const r2 = runAutoCycle({
-    enabled: true, reports, checklistOk: true, settings: wide,
+    enabled: true, reports, checklistOk: true, settings,
     trades: r.trades, now, newId: () => `s${++i}`, signalStates: r.signalStates,
   })
   assert.equal(r2.trades.filter((t) => !t.closedAt).length, 4)
-  // Com limite diário 3% e risco 1%/trade, o teto de risco aberto trava em 3
-  const capped = runAutoCycle({
-    enabled: true, reports, checklistOk: true, settings,
-    trades: [], now, newId: () => `s${++i}`, signalStates: baselines(reports),
-  })
-  assert.equal(capped.trades.filter((t) => !t.closedAt).length, 3)
 })
 
 test("runAutoCloses por tick de preço (outro símbolo também fecha)", () => {
@@ -496,7 +563,7 @@ test("exposure: SL em breakeven liberta cap (risco aberto ≈ 0)", async () => {
   const protectedTrade = trade({ stopLoss: 3600.275, breakevenAt: now.toISOString() })
   assert.equal(openRiskAmount(protectedTrade), 0)
   const exp = exposure([trade(), protectedTrade], settings)
-  assert.equal(exp.aggregateCap, 300) // min(4×1%, limite diário 3%) de 10000
+  assert.equal(exp.aggregateCap, 400) // 4×1% de 10000, sem teto diário
   assert.equal(exp.symbolCap, 200) // 2×1%
   assert.equal(exp.bySymbol.XAUUSD, 100) // só a posição não protegida
 })

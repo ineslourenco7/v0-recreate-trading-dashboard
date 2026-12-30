@@ -17,7 +17,7 @@
 
 ## Acrescentar (por ordem)
 1. Feed real + calendário económico com bloqueio pré-notícia. (crítico/médio)
-2. Risco: calculadora de lote, risco/trade, limite diário, pausa após 2 losses. (crítico/baixo)
+2. Risco: calculadora de lote, risco/trade, piso diário fixo (banca de início do dia × 0,94, reset Europe/Lisbon; sem outro limite nem teto de lucro), pausa após 2 losses. (crítico/baixo)
 3. Paper trading: abrir/fechar, PnL sessão, pós-trade automático no diário. (alto/médio)
 4. Alertas (preço/zona/notícia) no telemóvel. (médio/médio)
 5. MT5 real só no fim, Empresa Portugal, confirmação dupla + emergency close. (alto/alto)

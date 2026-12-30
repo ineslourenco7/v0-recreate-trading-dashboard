@@ -27,8 +27,8 @@
  *   bloqueiam 1m) e
  *   qualidade do feed/proxy (grau A/B obrigatório; C/blocked não abre).
  * - Exposição: máx. 1 posição por símbolo+TF, nunca direções opostas no
- *   mesmo símbolo, cap de risco agregado (≤ min(limite diário, 4× risco/
- *   trade)) e cap por símbolo (≤ 2× risco/trade) contando também trades
+ *   mesmo símbolo, cap de risco agregado (≤ 4× risco/trade) e cap por
+ *   símbolo (≤ 2× risco/trade) contando também trades
  *   manuais abertos. Se o cap restante for menor que o risco pretendido,
  *   o lote é reduzido para caber (mín. 0.01 e ≥25% do pretendido) em vez
  *   de duplicar exposição ao tamanho inteiro em 1m+5m+15m.
@@ -36,7 +36,11 @@
  *   fills de entrada/saída; custo ida+volta > 0.2R bloqueia (stop curto
  *   demais para pagar custos). Não é cotação do broker.
  * - Pausa de novas aberturas após 2 losses consecutivos (até ao dia
- *   seguinte) e ao atingir o limite diário de perda.
+ *   seguinte). Sem outro limite de perda: o travão é o piso diário
+ *   FIXO = banca de início do dia × 0,94 (reset Europe/Lisbon,
+ *   lib/cockpit.ts) — subir intradia não sobe o piso; equity ≤ piso
+ *   bloqueia novas entradas auto/manual nesse dia. Posições abertas
+ *   continuam vigiadas (SL/TP/breakeven/trailing) mesmo bloqueado.
  * - Gestão: a +1R o SL sobe para breakeven (entrada + custo de saída) e
  *   passa a trailing a 1R atrás do melhor preço observado (só aperta,
  *   nunca alarga); no TP1 fecha 50% (parcial, se houver TP2 e lote >0.01),
@@ -52,9 +56,11 @@
  * SL/invalidação/time-stop ao preço observado menos custo de mercado.
  */
 import {
-  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, dayPnl, isIndexSymbol, paperPnl,
-  type CalendarState, type CloseReason, type Direction, type FeedQuality,
-  type PaperTrade, type SymbolId, type Verdict,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, drawdownBlockReason,
+  drawdownStatus, isIndexSymbol, paperPnl, withUpdatedDayStart,
+  type CalendarState, type CloseReason, type Direction, type DrawdownState,
+  type DrawdownStatus, type FeedQuality, type PaperTrade, type SymbolId,
+  type Verdict,
 } from "./cockpit.ts"
 import {
   costInR, entryFill, exitFill, limitFillCost, marketFillCost, MAX_COST_R,
@@ -146,9 +152,12 @@ export type AutoSignalStates = Record<string, AutoSignalState>
 export const signalKey = (symbol: SymbolId, tf: Timeframe) => `${symbol}:${tf}`
 
 export interface AutoRiskSettings {
+  /** Equity atual (€): banca base + PnL fechado desde a base. */
   balance: number
   riskPct: number
-  dailyLimitPct: number
+  /** Estado persistente do piso diário (base/dia/banca de início). Obrigatório:
+   *  sem ele não há gate — quem chama tem de o passar sempre. */
+  drawdown: DrawdownState
   /** Caps opcionais (% do saldo); por omissão 4×/2× o risco/trade. */
   maxAggregateRiskPct?: number
   maxSymbolRiskPct?: number
@@ -190,13 +199,10 @@ export interface Exposure {
   symbolCap: number
 }
 
-/** Caps em € a partir das definições (agregado também ≤ limite diário). */
+/** Caps em €: agregado ≤ 4× risco/trade, por símbolo ≤ 2× (sem daily). */
 export function riskCaps(s: AutoRiskSettings): { aggregateCap: number; symbolCap: number } {
   if (!(s.balance > 0) || !(s.riskPct > 0)) return { aggregateCap: 0, symbolCap: 0 }
-  const aggPct = Math.min(
-    s.maxAggregateRiskPct ?? MAX_AGGREGATE_RISK_MULT * s.riskPct,
-    s.dailyLimitPct > 0 ? s.dailyLimitPct : Infinity,
-  )
+  const aggPct = s.maxAggregateRiskPct ?? MAX_AGGREGATE_RISK_MULT * s.riskPct
   const symPct = Math.min(s.maxSymbolRiskPct ?? MAX_SYMBOL_RISK_MULT * s.riskPct, aggPct)
   return {
     aggregateCap: Math.round(s.balance * aggPct) / 100,
@@ -244,9 +250,11 @@ export function lossPause(trades: PaperTrade[], now: Date): boolean {
   return Boolean(lastClose?.closedAt && dayOf(lastClose.closedAt) === dayOf(now.toISOString()))
 }
 
-export function dailyLimitHit(trades: PaperTrade[], s: AutoRiskSettings, now: Date): boolean {
-  if (!(s.balance > 0) || !(s.dailyLimitPct > 0)) return false
-  return dayPnl(trades, dayOf(now.toISOString())) <= -(s.balance * s.dailyLimitPct) / 100
+/** Estado do piso diário fixo p/ gates/UI (equity/início do dia/piso). */
+export function drawdownGate(
+  trades: PaperTrade[], s: AutoRiskSettings, now: Date = new Date(),
+): DrawdownStatus {
+  return drawdownStatus(trades, s.drawdown, now)
 }
 
 export interface OpenDecision {
@@ -267,6 +275,10 @@ export function evaluateAutoOpen(args: {
   previousSignal?: AutoSignalState | null
 }): OpenDecision {
   const { report, settings, trades, now } = args
+  // Piso diário fixo atingido: bloqueia já, seja qual for o sinal.
+  // (Gestão de posições abertas é separada e continua sempre.)
+  const dd = drawdownGate(trades, settings, now)
+  if (dd.blocked) return { trade: null, reasons: [drawdownBlockReason(dd)] }
   const reasons: string[] = []
   const signed = (n: number) => `${n > 0 ? "+" : ""}${n}`
   if (!args.enabled) reasons.push("Auto-paper desligado.")
@@ -392,8 +404,6 @@ export function evaluateAutoOpen(args: {
 
   if (lossPause(trades, now))
     return { trade: null, reasons: ["Pausa após 2 losses consecutivos — retoma no dia seguinte."] }
-  if (dailyLimitHit(trades, settings, now))
-    return { trade: null, reasons: ["Limite diário de perda atingido — parar hoje."] }
 
   // Fill de entrada adverso (spread/slippage simulados) e SL efetivo com
   // custo de saída reservado: lote e R:R já nascem líquidos de custos.
@@ -404,8 +414,7 @@ export function evaluateAutoOpen(args: {
     symbol: report.symbol, balance: settings.balance, riskPct: settings.riskPct,
     entry: fill, stopLoss: plan.stopLoss - dirSign * exitCost,
     takeProfit: exitFill(report.symbol, dir, plan.takeProfit1, "limit"),
-    dailyLimitPct: settings.dailyLimitPct,
-    dayPnl: dayPnl(trades, dayOf(now.toISOString())),
+    drawdown: dd,
     // A pausa de 2 losses já foi tratada acima com regra de dia seguinte;
     // aqui só passa streak <2 ou streak de dias anteriores.
     consecutiveLosses: 0,
@@ -456,7 +465,7 @@ export function evaluateAutoOpen(args: {
         `volatilidade ${report.volatility?.regime ?? "?"}`,
         `feed grau ${report.quality?.grade ?? "?"} ${report.quality?.score ?? "?"}/100`,
         `custos sim. ${cR.toFixed(2)}R (≤${MAX_COST_R}R)`,
-        `banca ${settings.balance} € · risco ${settings.riskPct}%`,
+        `equity ${settings.balance} € · risco ${settings.riskPct}% · banca início dia ${dd.dayStartEquityEur} € · piso diário ${dd.floorEur} €`,
         `invalidação: ${plan.invalidation}`,
       ].join(" · "),
     },
@@ -671,6 +680,10 @@ export function runAutoCloses(
  * atualizam o registo. A UI persiste `signalStates` em localStorage.
  * `blockReasons` traz, com o auto ligado, o motivo de espera/skip de cada
  * símbolo+TF (primeiro gate que falhou), para a UI mostrar sem encher.
+ * Devolve também o estado do piso com dia/banca de início atualizados
+ * (a UI persiste-o) e o status (equity/início do dia/piso) após os fechos do
+ * ciclo: o dimensionamento das aberturas já usa a equity pós-fecho.
+ * Com drawdown bloqueado, fechos/gestão correm na mesma — só não abre.
  */
 export function runAutoCycle(args: {
   enabled: boolean
@@ -684,16 +697,23 @@ export function runAutoCycle(args: {
 }): {
   trades: PaperTrade[]; events: AutoEvent[]; blockReasons: string[]
   signalStates: AutoSignalStates
+  drawdown: DrawdownState; drawdownStatus: DrawdownStatus
 } {
   // Invalidação exige score do TF da posição: sem relatório desse TF, tick sem score.
+  // Gestão/fechos primeiro, sempre — mesmo com drawdown bloqueado.
   let { trades, events } = runAutoClosesWithTf(args.trades, args.reports, args.now)
+  const status = drawdownGate(trades, args.settings, args.now)
+  const drawdown = withUpdatedDayStart(args.settings.drawdown, status)
+  const settings: AutoRiskSettings = {
+    ...args.settings, balance: status.equityEur, drawdown,
+  }
   const blockReasons: string[] = []
   const signalStates: AutoSignalStates = { ...(args.signalStates ?? {}) }
   for (const report of args.reports) {
     const key = signalKey(report.symbol, report.primaryTf)
     const decision = evaluateAutoOpen({
       enabled: args.enabled, report, checklistOk: args.checklistOk,
-      settings: args.settings, trades, now: args.now, id: args.newId(),
+      settings, trades, now: args.now, id: args.newId(),
       previousSignal: signalStates[key] ?? null,
     })
     if (decision.trade) {
@@ -708,7 +728,8 @@ export function runAutoCycle(args: {
     } else if (args.enabled) {
       const slotOpen = trades.some((t) => isOpen(t) && t.symbol === report.symbol
         && (t.timeframe === report.primaryTf || !t.timeframe))
-      blockReasons.push(slotOpen
+      const ddBlocked = decision.reasons[0]?.startsWith("Piso diário")
+      blockReasons.push(slotOpen && !ddBlocked
         ? `${report.symbol} ${report.primaryTf}: posição aberta — a gerir SL/TP/invalidação, sem nova entrada.`
         : `${report.symbol} ${report.primaryTf}: ${decision.reasons[0] ?? "À espera de sinal."}`)
     }
@@ -721,7 +742,7 @@ export function runAutoCycle(args: {
       }
     }
   }
-  return { trades, events, blockReasons, signalStates }
+  return { trades, events, blockReasons, signalStates, drawdown, drawdownStatus: status }
 }
 
 function runAutoClosesWithTf(

@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, dayPnl,
-  type Direction, type PaperTrade, type SymbolId,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, drawdownStatus,
+  initialDrawdownState, normalizeDrawdownState, withUpdatedDayStart,
+  type Direction, type DrawdownState, type PaperTrade, type SymbolId,
 } from "@/lib/cockpit"
 import {
-  closeReasonLabel, closeTrade, dailyLimitHit, exposure, lossPause, openAuto,
+  closeReasonLabel, closeTrade, exposure, lossPause, openAuto,
   openPnl, rMultiple, runAutoCloses, runAutoCycle, timeStopMinutes,
   type AutoEvent, type AutoReport, type AutoSignalStates,
 } from "@/lib/autopaper"
@@ -26,12 +27,12 @@ const SECTIONS: Section[] = ["Cockpit", "Gráficos", "Sinais", "Risco", "Paper",
 const STORE = "tradingroom-paper-v1"
 const NOTES = "tradingroom-journal-notes-v1"
 const TF_STORE = "tradingroom-primary-tf-v1"
-/** Toggle auto-paper + saldo/risco/limite + registo de eventos (neste browser). */
+/** Toggle auto-paper + banca base/risco/piso diário + eventos (neste browser). */
 const AUTO_STORE = "tradingroom-autopaper-v1"
 /** Registo de decisões/gates do auto (máx. 500, neste browser). */
 const DECISIONS_STORE = "tradingroom-decisions-v1"
 const ALL_TF: Timeframe[] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
-const CHECKS = ["Plano definido (entrada/SL/TP)", "Sem notícia de alto impacto na janela", "Risco dentro do limite", "Estado emocional calmo"]
+const CHECKS = ["Plano definido (entrada/SL/TP)", "Sem notícia de alto impacto na janela", "Risco dentro do piso diário", "Estado emocional calmo"]
 
 const fmt = (n: number | null | undefined, d = 2) =>
   n == null || !Number.isFinite(n) ? "—" : n.toLocaleString("pt-PT", { minimumFractionDigits: d, maximumFractionDigits: d })
@@ -159,7 +160,8 @@ export function CockpitPro() {
   const [toggles, setToggles] = useState<ChartToggles>({ ema: true, bb: true, vwap: true, levels: true, volume: true })
   const [balance, setBalance] = useState("1023.50")
   const [riskPct, setRiskPct] = useState("2")
-  const [dailyLimit, setDailyLimit] = useState("3.9082")
+  // Piso diário fixo: banca de início do dia × 0,94 (reset Europe/Lisbon).
+  const [ddState, setDdState] = useState<DrawdownState>(() => initialDrawdownState(new Date()))
   const [sl, setSl] = useState("")
   const [tp, setTp] = useState("")
   const [checks, setChecks] = useState<boolean[]>(CHECKS.map(() => false))
@@ -184,14 +186,27 @@ export function CockpitPro() {
   const tradesRef = useRef<PaperTrade[]>([])
   const signalStatesRef = useRef<AutoSignalStates>({})
   const hydratedRef = useRef(false)
-  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 1023.50, riskPct: 2, dailyLimitPct: 3.9082 })
+  // Equity = banca base + PnL fechado desde a base; piso = início do dia × 0,94.
+  const ddStatus = drawdownStatus(trades, ddState)
+  const ddRef = useRef(ddState)
+  const autoRef = useRef({
+    enabled: false, checklistOk: false, balance: 1023.50, riskPct: 2,
+    drawdown: ddState,
+  })
   useEffect(() => { tradesRef.current = trades }, [trades])
+  useEffect(() => { ddRef.current = ddState }, [ddState])
+  // Reset diário Europe/Lisbon com a página aberta: dia novo fixa a banca
+  // de início na equity então observada e persiste.
+  useEffect(() => {
+    if (!hydrated || ddStatus.day === ddState.day) return
+    setDdState((prev) => withUpdatedDayStart(prev, drawdownStatus(tradesRef.current, prev)))
+  }, [hydrated, ddStatus.day, ddState.day])
   useEffect(() => {
     autoRef.current = {
       enabled: autoEnabled, checklistOk: checks.every(Boolean),
-      balance: num(balance), riskPct: num(riskPct, 2), dailyLimitPct: num(dailyLimit, 3.9082),
+      balance: ddStatus.equityEur, riskPct: num(riskPct, 2), drawdown: ddState,
     }
-  }, [autoEnabled, checks, balance, riskPct, dailyLimit])
+  }, [autoEnabled, checks, riskPct, ddState, ddStatus.equityEur])
 
   useEffect(() => {
     const id = setTimeout(() => {
@@ -207,17 +222,19 @@ export function CockpitPro() {
         const saved = JSON.parse(localStorage.getItem(AUTO_STORE) ?? "null")
         if (saved) {
           setAutoEnabled(Boolean(saved.enabled))
-          // Migração banca 1000: o default antigo era 10000; trades antigos
-          // ficam assinalados legado ÷10 nos relatórios. Se ela voltar a pôr
-          // 10000 à mão, bank1000=true impede nova migração.
-          if (!saved.risk2) {
-            // Perfil aprovado 2026-12-30: banca composta 1023,50 €,
-            // risco 2%/trade e limite diário ~40 € (3,9082% da banca).
-            setBalance("1023.50"); setRiskPct("2"); setDailyLimit("3.9082")
+          if (!saved.ddFloor) {
+            // Migração 2026-12-30: banca composta 1.023,50 €, risco
+            // 2%/trade, SEM limite fixo — piso diário fixo de hoje
+            // 962,09 € (início do dia × 0,94, reset Europe/Lisbon).
+            // PnL fechado antes desta base não volta a contar.
+            const fresh = initialDrawdownState(new Date())
+            setBalance("1023.50"); setRiskPct("2")
+            ddRef.current = fresh; setDdState(fresh)
           } else {
-            if (saved.balance) setBalance(String(saved.balance))
+            const restored = normalizeDrawdownState(saved.drawdown, new Date())
+            ddRef.current = restored; setDdState(restored)
+            setBalance(String(restored.baseEquityEur))
             if (saved.riskPct) setRiskPct(String(saved.riskPct))
-            if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
           }
           if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
           if (typeof saved.alertsEnabled === "boolean") setAlertsEnabled(saved.alertsEnabled)
@@ -239,17 +256,19 @@ export function CockpitPro() {
   useEffect(() => {
     if (!hydrated) return
     localStorage.setItem(AUTO_STORE, JSON.stringify({
-      enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
-      signalStates, alertsEnabled, bank1000: true, risk2: true,
+      enabled: autoEnabled, balance, riskPct, drawdown: ddState,
+      events: autoEvents.slice(0, 30),
+      signalStates, alertsEnabled, bank1000: true, risk2: true, ddFloor: true,
     }))
-  }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, alertsEnabled, hydrated])
+  }, [autoEnabled, balance, riskPct, ddState, autoEvents, signalStates, alertsEnabled, hydrated])
 
   const applyAuto = useCallback((result: {
     trades: PaperTrade[]; events: AutoEvent[]; blockReasons?: string[]
-    signalStates?: AutoSignalStates
+    signalStates?: AutoSignalStates; drawdown?: DrawdownState
   }) => {
     tradesRef.current = result.trades
     setTrades(result.trades)
+    if (result.drawdown) { ddRef.current = result.drawdown; setDdState(result.drawdown) }
     if (result.events.length) {
       setAutoEvents((ev) => [...result.events].reverse().concat(ev).slice(0, 30))
       if (alertsEnabledRef.current) {
@@ -322,7 +341,7 @@ export function CockpitPro() {
       const a = autoRef.current
       applyAuto(runAutoCycle({
         enabled: a.enabled, reports, checklistOk: a.checklistOk,
-        settings: { balance: a.balance, riskPct: a.riskPct, dailyLimitPct: a.dailyLimitPct },
+        settings: { balance: a.balance, riskPct: a.riskPct, drawdown: a.drawdown },
         trades: tradesRef.current, now: new Date(), newId: () => crypto.randomUUID(),
         signalStates: signalStatesRef.current,
       }))
@@ -360,12 +379,16 @@ export function CockpitPro() {
 
   const price = report?.price ?? null
   const risk = useMemo(() => price == null ? null : calcRisk({
-    symbol, balance: num(balance), riskPct: num(riskPct, 2), entry: price,
+    symbol, balance: ddStatus.equityEur, riskPct: num(riskPct, 2), entry: price,
     stopLoss: num(sl, price), takeProfit: tp ? num(tp) : undefined,
-    dailyLimitPct: num(dailyLimit, 3.9082), dayPnl: dayPnl(trades),
+    drawdown: {
+      blocked: ddStatus.blocked, equityEur: ddStatus.equityEur,
+      dayStartEquityEur: ddStatus.dayStartEquityEur, floorEur: ddStatus.floorEur,
+    },
     // Pausa de 2 losses vale no dia; no dia seguinte retoma (igual ao auto).
     consecutiveLosses: lossPause(trades, new Date()) ? consecutiveLosses(trades) : 0,
-  }), [symbol, balance, riskPct, dailyLimit, sl, tp, price, trades])
+  }), [symbol, riskPct, sl, tp, price, trades,
+    ddStatus.equityEur, ddStatus.blocked, ddStatus.floorEur, ddStatus.dayStartEquityEur])
 
   const open = trades.filter((t) => !t.closedAt)
   const closed = trades.filter((t) => t.closedAt)
@@ -374,12 +397,13 @@ export function CockpitPro() {
     .filter((t) => t.closedAt && lisbonDay(t.closedAt) === todayLisbon())
     .reduce((s, t) => s + (normalizedPnl(t) ?? 0), 0) * 100) / 100
   const slotTaken = open.some((t) => t.symbol === symbol && (t.timeframe === primaryTf || !t.timeframe))
-  const canPaper = Boolean(report && price != null && risk && !risk.blocked && checks.every(Boolean)
+  const canPaper = Boolean(report && price != null && risk && !risk.blocked && !ddStatus.blocked
+    && checks.every(Boolean)
     && (report.verdict === "BUY" || report.verdict === "SELL") && !slotTaken)
   const priceFor = (s: SymbolId) => (s === symbol && price != null ? price : prices[s] ?? null)
-  const autoSettings = { balance: num(balance), riskPct: num(riskPct, 2), dailyLimitPct: num(dailyLimit, 3.9082) }
+  const autoSettings = { balance: ddStatus.equityEur, riskPct: num(riskPct, 2), drawdown: ddState }
   const pausedNow = lossPause(trades, new Date())
-  const limitHitNow = dailyLimitHit(trades, autoSettings, new Date())
+  const floorBlockedNow = ddStatus.blocked
 
   function applyPlan() {
     if (!report?.plan) return
@@ -388,7 +412,7 @@ export function CockpitPro() {
     setSection("Risco")
   }
   function openPaper(direction: Direction) {
-    if (price == null || !risk) return
+    if (price == null || !risk || ddStatus.blocked) return
     const stopLoss = num(sl, price)
     const fill = entryFill(symbol, direction, price)
     setTrades((t) => [{
@@ -402,8 +426,8 @@ export function CockpitPro() {
       timeframe: primaryTf, auto: false, score: report?.score,
       confidence: report?.confidence,
       riskAmount: Math.round((Math.abs(fill - stopLoss) + marketFillCost(symbol)) * CONTRACT_SIZE[symbol] * risk.lot * 100) / 100,
-      rMultiple: null, closeReason: null, bankEur: num(balance),
-      gateSummary: `manual · checklist completa · veredito ${report?.verdict ?? "?"} score ${report?.score ?? "?"} · confiança ${report?.confidence ?? "?"} · banca ${num(balance)} € · risco ${riskPct}%${report?.plan?.invalidation ? ` · invalidação: ${report.plan.invalidation}` : ""}`,
+      rMultiple: null, closeReason: null, bankEur: ddStatus.equityEur,
+      gateSummary: `manual · checklist completa · veredito ${report?.verdict ?? "?"} score ${report?.score ?? "?"} · confiança ${report?.confidence ?? "?"} · equity ${ddStatus.equityEur} € · risco ${riskPct}% · banca início dia ${ddStatus.dayStartEquityEur} € · piso diário ${ddStatus.floorEur} €${report?.plan?.invalidation ? ` · invalidação: ${report.plan.invalidation}` : ""}`,
     }, ...t])
     // Com auto ligado a checklist mantém-se (senão o auto parava de abrir).
     if (!autoEnabled) setChecks(CHECKS.map(() => false))
@@ -477,7 +501,7 @@ export function CockpitPro() {
               className={`mt-1.5 rounded-full border px-2.5 py-1 text-[11px] font-black tracking-wide transition ${autoEnabled ? "border-emerald-400/60 bg-emerald-400/10 text-emerald-300" : "border-border text-muted-foreground hover:bg-secondary/60"}`}>
               AUTO-PAPER {autoEnabled ? "LIGADO" : "DESLIGADO"}
               {openAuto(trades).length > 0 ? ` · ${openAuto(trades).length} posição(ões) auto aberta(s)` : ""}
-              {pausedNow ? " · PAUSA (2 losses)" : limitHitNow ? " · LIMITE DIÁRIO" : ""}
+              {pausedNow ? " · PAUSA (2 losses)" : floorBlockedNow ? " · PISO DIÁRIO" : ""}
             </button>
           </div>
           {report && <Gauge score={report.score} />}
@@ -795,15 +819,18 @@ export function CockpitPro() {
             (ouro fora de sessão não abre; Ásia só 15m forte; índices fora da sessão cash NY não abrem; volatilidade extrema nunca)
             e qualidade do feed/proxy grau A/B — máx. 1 posição por símbolo+TF, nunca direções
             opostas no mesmo símbolo.
-            Caps de exposição: risco agregado ≤ min(limite diário, 4× risco/trade) e por símbolo
+            Caps de exposição: risco agregado ≤ 4× risco/trade e por símbolo
             ≤ 2× risco/trade (conta também manuais; prioridade 15m → 5m → 1m) — se o cap restante
             for menor, o lote é reduzido em vez de duplicar exposição 1m+5m+15m ao tamanho inteiro.
             Fills com spread/slippage simulados por símbolo (ex. {symbol}: {costModelLabel(symbol)}) —
             custo &gt; 0,2R do stop bloqueia. Gestão: a +1R SL para breakeven e trailing a 1R do melhor
             preço; no TP1 fecha 50% e o resto vai protegido para o TP2. Fecha ainda por SL/TP,
             invalidação ou time-stop (48 velas do TF, máx. 7 dias), registando PnL/R no journal.
-            Pausa após 2 losses seguidos
-            e ao atingir o limite diário (retoma no dia seguinte). Mock nunca abre nem fecha.
+            Pausa após 2 losses seguidos (retoma no dia seguinte).
+            Piso diário FIXO = banca de início do dia × 0,94 (reset Europe/Lisbon): equity ≤ piso
+            bloqueia novas entradas auto/manual nesse dia — subir intradia não sobe o piso
+            (início 1.000 € → piso 940 € todo o dia, mesmo subindo a 1.100 €) e não há limite
+            de lucro/TP diário. Posições abertas continuam vigiadas. Mock nunca abre nem fecha.
             <b className="text-foreground"> Sem MT5 real — só simulação.</b> Desligar trava aberturas novas;
             posições auto abertas continuam a ser geridas até fechar (ou fecha à mão abaixo).
           </p>
@@ -812,7 +839,7 @@ export function CockpitPro() {
               <p className="font-semibold text-amber-300">⚠ Checklist pré-trade incompleta — o auto não abre até marcares os 4 itens abaixo (a checklist é por sessão, não fica guardada).</p>
             )}
             {pausedNow && <p className="font-semibold text-red-400">⛔ Pausa após 2 losses consecutivos — novas aberturas só no dia seguinte.</p>}
-            {limitHitNow && <p className="font-semibold text-red-400">⛔ Limite diário de perda atingido (hoje {fmt(todayNormPnl)} € normalizado banca 1000) — parar hoje.</p>}
+            {floorBlockedNow && <p className="font-semibold text-red-400">⛔ Piso diário atingido: equity {fmt(ddStatus.equityEur)} € ≤ piso {fmt(ddStatus.floorEur)} € (94% do início do dia {fmt(ddStatus.dayStartEquityEur)} €) — novas entradas bloqueadas hoje; abertas continuam vigiadas; reset amanhã (Europe/Lisbon).</p>}
             {autoEnabled && autoBlock.length === 0 && (
               <p className="text-muted-foreground">À espera de transição fresca BUY/SELL em fecho de vela 1m/5m/15m…</p>
             )}
@@ -832,6 +859,25 @@ export function CockpitPro() {
               </p>
             )
           })()}
+          <div className={`mt-2 grid grid-cols-2 gap-2 text-[12.5px] sm:grid-cols-5 ${floorBlockedNow ? "text-red-300" : ""}`}
+            aria-label="Piso diário fixo">
+            {[
+              ["Equity (fechado)", `${fmt(ddStatus.equityEur)} €`],
+              [`Banca início dia ${ddStatus.day}`, `${fmt(ddStatus.dayStartEquityEur)} €`],
+              ["Piso fixo hoje (×0,94)", `${fmt(ddStatus.floorEur)} €`],
+              ["Distância ao piso", `${fmt(ddStatus.distanceEur)} € (${fmt(ddStatus.distancePct)}%)`],
+              ["Queda desde início", `${fmt(ddStatus.drawdownPct)}%`],
+            ].map(([k, v]) => (
+              <p key={k} className="rounded-lg border border-border/60 p-2">
+                <span className="block text-[10.5px] font-bold uppercase tracking-wide text-muted-foreground">{k}</span>
+                <b className="font-mono">{v}</b>
+              </p>
+            ))}
+          </div>
+          <p className="mt-1 text-[11.5px] text-muted-foreground">
+            Equity = banca base {fmt(ddStatus.baseEquityEur)} € + PnL fechado desde a base ({signed(ddStatus.closedPnlEur, 2)} €;
+            legado anterior à base não duplica). Risco/trade {riskPct}% da equity. Sem limite de lucro diário.
+          </p>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[12.5px]">
             <label className="flex items-center gap-1.5 font-semibold">
               <input type="checkbox" checked={alertsEnabled} onChange={(e) => setAlertsEnabled(e.target.checked)} />
@@ -877,7 +923,7 @@ export function CockpitPro() {
             </ul>
           )}
           <p className="mt-2 text-[11.5px] text-muted-foreground">
-            Estado guardado neste browser (localStorage): toggle, saldo/risco/limite, trades, journal, eventos
+            Estado guardado neste browser (localStorage): toggle, banca base/risco/piso diário (dia + banca de início), trades, journal, eventos
             e último veredito por símbolo+TF (para detetar transição fresca; sem registo anterior não abre).
             O auto só corre com esta página aberta; movimentos entre polls (~15–30s) podem não ser apanhados
             (peak/trailing só vê preços observados). Custos são pressupostos simulados, não cotação do broker.
@@ -888,9 +934,22 @@ export function CockpitPro() {
           <section className={card}>
             <h2 className="mb-2 text-sm font-black uppercase tracking-wide">Risco — calculadora de lote</h2>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              <div><label className={label} htmlFor="bal">Saldo paper €</label><input id="bal" className={input} inputMode="decimal" value={balance} onChange={(e) => setBalance(e.target.value)} /></div>
-              <div><label className={label} htmlFor="rp">Risco/trade %</label><input id="rp" className={input} inputMode="decimal" value={riskPct} onChange={(e) => setRiskPct(e.target.value)} /></div>
-              <div><label className={label} htmlFor="dl">Limite diário %</label><input id="dl" className={input} inputMode="decimal" value={dailyLimit} onChange={(e) => setDailyLimit(e.target.value)} /></div>
+              <div><label className={label} htmlFor="bal">Banca base € (âncora)</label>
+                <input id="bal" className={input} inputMode="decimal" value={balance}
+                  onChange={(e) => setBalance(e.target.value)}
+                  onBlur={() => {
+                    const v = num(balance)
+                    if (v > 0 && v !== ddState.baseEquityEur) {
+                      const fresh = initialDrawdownState(new Date(), v)
+                      ddRef.current = fresh; setDdState(fresh)
+                    } else setBalance(String(ddState.baseEquityEur))
+                  }} /></div>
+              <div><label className={label} htmlFor="rp">Risco/trade % equity</label><input id="rp" className={input} inputMode="decimal" value={riskPct} onChange={(e) => setRiskPct(e.target.value)} /></div>
+              <div className="rounded-md border border-border p-2 text-sm">
+                <span className={label}>Piso fixo hoje</span>
+                <strong className={floorBlockedNow ? "text-red-400" : ""}>{fmt(ddStatus.floorEur)} €</strong>
+                <span className="text-muted-foreground"> · equity {fmt(ddStatus.equityEur)} €</span>
+              </div>
               <div><label className={label} htmlFor="sl">Stop loss</label><input id="sl" className={input} inputMode="decimal" placeholder={price ? String(price) : ""} value={sl} onChange={(e) => setSl(e.target.value)} /></div>
               <div><label className={label} htmlFor="tp">Take profit</label><input id="tp" className={input} inputMode="decimal" value={tp} onChange={(e) => setTp(e.target.value)} /></div>
               <div className="rounded-md border border-border p-2 text-sm">
@@ -900,6 +959,7 @@ export function CockpitPro() {
               </div>
             </div>
             <p className="mt-2 text-[11.5px] text-muted-foreground">
+              Alterar a banca base reinicia a âncora e o piso de hoje (PnL anterior deixa de contar na equity).
               Contrato assumido: XAUUSD 1 lote = 100 oz · BTCUSD 1 lote = 1 BTC · US100/US30 1 lote = 1 unidade do índice
               (1 ponto = 1 $/lote) — confirmar na especificação do símbolo no broker antes de qualquer uso real (índices variam por broker).
               {report.plan && <> <button onClick={applyPlan} className="font-bold text-cyan-300 underline">Preencher SL/TP do plano {report.plan.direction}</button></>}
@@ -924,7 +984,8 @@ export function CockpitPro() {
               <button disabled={!canPaper || report.verdict !== "SELL"} onClick={() => openPaper("SELL")}
                 className="rounded-lg bg-red-500 px-4 py-2 text-sm font-black text-black transition disabled:opacity-30">SELL paper</button>
               {!canPaper && <span className="self-center text-[12px] text-muted-foreground">
-                {slotTaken ? `Já há posição aberta em ${symbol} ${primaryTf} (máx. 1 por símbolo+TF).` : "Só com veredito BUY/SELL, risco válido e checklist completa."}
+                {floorBlockedNow ? "Piso diário atingido — novas entradas manuais bloqueadas hoje (abertas continuam vigiadas)."
+                  : slotTaken ? `Já há posição aberta em ${symbol} ${primaryTf} (máx. 1 por símbolo+TF).` : "Só com veredito BUY/SELL, risco válido e checklist completa."}
               </span>}
             </div>
             {open.map((t) => {

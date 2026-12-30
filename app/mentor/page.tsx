@@ -25,7 +25,7 @@ const insightPool: Record<MentorMode, Insight[]> = {
   ],
   Risco: [
     { id: "r1", title: "Reduzir exposição", severity: "Atenção", body: "Para este contexto, o risco sugerido é 0.5% até haver confirmação de direção." },
-    { id: "r2", title: "Trade bloqueado", severity: "Bloqueio", body: "Não executar se já atingiste o limite diário ou se a entrada não respeitar SL lógico." },
+    { id: "r2", title: "Trade bloqueado", severity: "Bloqueio", body: "Não executar se a equity já caiu ao piso diário fixo (banca de início do dia × 0,94) ou se a entrada não respeitar SL lógico." },
   ],
   Setup: [
     { id: "st1", title: "Setup 123 incompleto", severity: "Atenção", body: "A Vela 3 ainda não confirmou continuação. Espera fecho acima/abaixo da estrutura." },

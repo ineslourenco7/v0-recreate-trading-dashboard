@@ -72,7 +72,7 @@ test("4h ancorado à sessão: buckets 09:30–13:30 e 13:30–16:00 ET", () => {
 test("risco/contrato US100/US30: 1 lote = 1 unidade (1 ponto = 1 $/lote)", () => {
   const r = calcRisk({
     symbol: "US100", balance: 10000, riskPct: 1, entry: 27800, stopLoss: 27750,
-    takeProfit: 27900, dailyLimitPct: 3, dayPnl: 0, consecutiveLosses: 0,
+    takeProfit: 27900, consecutiveLosses: 0,
   })
   assert.equal(r.lot, 2) // 100 € / (50 pts × 1)
   assert.equal(r.blocked, false)
@@ -181,7 +181,7 @@ const prevWait = {
 }
 const openArgs = (over: Partial<Parameters<typeof evaluateAutoOpen>[0]> = {}) => ({
   enabled: true, report: indexReport(), checklistOk: true,
-  settings: { balance: 10000, riskPct: 1, dailyLimitPct: 3 },
+  settings: { balance: 10000, riskPct: 1, drawdown: { baseEquityEur: 10000, baseAt: "2026-12-29T00:00:00Z", day: "2026-12-29", dayStartEquityEur: 10000 } },
   trades: [] as PaperTrade[], now, id: "idx1", previousSignal: prevWait, ...over,
 })
 
@@ -239,7 +239,7 @@ test("resultados/exposição incluem os 4 símbolos", () => {
   assert.equal(groups.find((g) => g.key === "US30")!.stats.trades, 1)
   assert.equal(filterTrades([closed], { timeframe: "all", symbol: "US30", state: "all" }).length, 1)
   assert.equal(filterTrades([closed], { timeframe: "all", symbol: "US100", state: "all" }).length, 0)
-  const exp = exposure([], { balance: 10000, riskPct: 1, dailyLimitPct: 3 })
+  const exp = exposure([], { balance: 10000, riskPct: 1, drawdown: { baseEquityEur: 10000, baseAt: "2026-12-29T00:00:00Z", day: "2026-12-29", dayStartEquityEur: 10000 } })
   assert.deepEqual(Object.keys(exp.bySymbol), SYMBOLS)
 })
 
