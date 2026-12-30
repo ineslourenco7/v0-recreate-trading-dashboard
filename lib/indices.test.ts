@@ -72,7 +72,7 @@ test("4h ancorado à sessão: buckets 09:30–13:30 e 13:30–16:00 ET", () => {
 test("risco/contrato US100/US30: 1 lote = 1 unidade (1 ponto = 1 $/lote)", () => {
   const r = calcRisk({
     symbol: "US100", balance: 10000, riskPct: 1, entry: 27800, stopLoss: 27750,
-    takeProfit: 27900, consecutiveLosses: 0,
+    takeProfit: 27900,
   })
   assert.equal(r.lot, 2) // 100 € / (50 pts × 1)
   assert.equal(r.blocked, false)

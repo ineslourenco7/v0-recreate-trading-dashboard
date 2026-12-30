@@ -158,7 +158,7 @@ export function weeklyReports(trades: PaperTrade[], now = new Date()): PeriodRep
 }
 
 /* ---------------- Registo de decisões/gates ---------------- */
-export type DecisionKind = "opened" | "closed" | "partial" | "breakeven" | "trailing" | "paused" | "gate"
+export type DecisionKind = "opened" | "closed" | "partial" | "breakeven" | "trailing" | "gate"
 export interface DecisionEntry {
   at: string
   kind: DecisionKind

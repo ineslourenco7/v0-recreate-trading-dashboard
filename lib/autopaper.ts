@@ -35,12 +35,13 @@
  * - Custos simulados (lib/execution.ts): spread+slippage assumidos nos
  *   fills de entrada/saída; custo ida+volta > 0.2R bloqueia (stop curto
  *   demais para pagar custos). Não é cotação do broker.
- * - Pausa de novas aberturas após 2 losses consecutivos (até ao dia
- *   seguinte). Sem outro limite de perda: o travão é o piso diário
- *   FIXO = banca de início do dia × 0,94 (reset Europe/Lisbon,
- *   lib/cockpit.ts) — subir intradia não sobe o piso; equity ≤ piso
- *   bloqueia novas entradas auto/manual nesse dia. Posições abertas
- *   continuam vigiadas (SL/TP/breakeven/trailing) mesmo bloqueado.
+ * - Sem pausa por losses seguidos nem outro limite diário (nem teto de
+ *   lucro): o único travão diário é o piso FIXO = banca de início do
+ *   dia × 0,94 (reset Europe/Lisbon, lib/cockpit.ts) — subir intradia
+ *   não sobe o piso; equity ≤ piso bloqueia novas entradas auto/manual
+ *   nesse dia. Posições abertas continuam vigiadas
+ *   (SL/TP/breakeven/trailing) mesmo bloqueado. Caps de exposição
+ *   (agregado/símbolo) mantêm-se sempre.
  * - Gestão: a +1R o SL sobe para breakeven (entrada + custo de saída) e
  *   passa a trailing a 1R atrás do melhor preço observado (só aperta,
  *   nunca alarga); no TP1 fecha 50% (parcial, se houver TP2 e lote >0.01),
@@ -56,7 +57,7 @@
  * SL/invalidação/time-stop ao preço observado menos custo de mercado.
  */
 import {
-  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, drawdownBlockReason,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, drawdownBlockReason,
   drawdownStatus, isIndexSymbol, paperPnl, withUpdatedDayStart,
   type CalendarState, type CloseReason, type Direction, type DrawdownState,
   type DrawdownStatus, type FeedQuality, type PaperTrade, type SymbolId,
@@ -165,11 +166,10 @@ export interface AutoRiskSettings {
 
 export interface AutoEvent {
   at: string
-  kind: "opened" | "closed" | "paused" | "partial" | "breakeven" | "trailing"
+  kind: "opened" | "closed" | "partial" | "breakeven" | "trailing"
   text: string
 }
 
-const dayOf = (iso: string) => iso.slice(0, 10)
 export const isOpen = (t: PaperTrade) => !t.closedAt
 export const openAuto = (trades: PaperTrade[]) => trades.filter((t) => t.auto && isOpen(t))
 
@@ -236,18 +236,6 @@ export function rMultiple(t: PaperTrade): number | null {
   if (t.rMultiple != null) return t.rMultiple
   const risk = tradeRiskAmount(t)
   return t.pnl != null && risk > 0 ? Math.round((t.pnl / risk) * 100) / 100 : null
-}
-
-/**
- * Pausa após 2 losses: vale para o resto do dia do último fecho.
- * No dia seguinte o auto pode retomar (se perder outra vez, pausa de novo).
- */
-export function lossPause(trades: PaperTrade[], now: Date): boolean {
-  if (consecutiveLosses(trades) < 2) return false
-  const lastClose = trades
-    .filter((t) => t.closedAt)
-    .sort((a, b) => (b.closedAt ?? "").localeCompare(a.closedAt ?? ""))[0]
-  return Boolean(lastClose?.closedAt && dayOf(lastClose.closedAt) === dayOf(now.toISOString()))
 }
 
 /** Estado do piso diário fixo p/ gates/UI (equity/início do dia/piso). */
@@ -402,9 +390,6 @@ export function evaluateAutoOpen(args: {
       return { trade: null, reasons: [`Cooldown após fecho em ${report.symbol} ${report.primaryTf}: faltam ${Math.ceil(waitMin - elapsedMin)} min.`] }
   }
 
-  if (lossPause(trades, now))
-    return { trade: null, reasons: ["Pausa após 2 losses consecutivos — retoma no dia seguinte."] }
-
   // Fill de entrada adverso (spread/slippage simulados) e SL efetivo com
   // custo de saída reservado: lote e R:R já nascem líquidos de custos.
   const fill = entryFill(report.symbol, dir, price)
@@ -415,9 +400,6 @@ export function evaluateAutoOpen(args: {
     entry: fill, stopLoss: plan.stopLoss - dirSign * exitCost,
     takeProfit: exitFill(report.symbol, dir, plan.takeProfit1, "limit"),
     drawdown: dd,
-    // A pausa de 2 losses já foi tratada acima com regra de dia seguinte;
-    // aqui só passa streak <2 ou streak de dias anteriores.
-    consecutiveLosses: 0,
   })
   if (risk.blocked) return { trade: null, reasons: risk.blockReasons }
 

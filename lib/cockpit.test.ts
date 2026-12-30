@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   analyze, calcRisk, drawdownStatus, initialDrawdownState, lisbonDayKey,
-  normalizeDrawdownState, paperPnl, consecutiveLosses, withUpdatedDayStart,
+  normalizeDrawdownState, paperPnl, withUpdatedDayStart,
   type CalendarState, type DrawdownState, type FeedSnapshot, type PaperTrade,
 } from "./cockpit.ts"
 
@@ -27,21 +27,20 @@ test("strong uptrend can BUY, downtrend can SELL", () => {
   const down = Array.from({ length: 60 }, (_, i) => 200 - i * 0.3 + Math.sin(i / 2) * 3)
   assert.equal(analyze(feed({ closes: down, change24hPct: -2 }), calOk).verdict, "SELL")
 })
-test("risk lot XAUUSD and blocks", () => {
-  const r = calcRisk({ symbol: "XAUUSD", balance: 10000, riskPct: 1, entry: 3600, stopLoss: 3590, takeProfit: 3620, consecutiveLosses: 0 })
+test("risk lot XAUUSD (sem pausa por losses no calcRisk manual)", () => {
+  const r = calcRisk({ symbol: "XAUUSD", balance: 10000, riskPct: 1, entry: 3600, stopLoss: 3590, takeProfit: 3620 })
   assert.equal(r.riskAmount, 100)
   assert.equal(r.lot, 0.1)
   assert.equal(r.rewardRisk, 2)
   assert.equal(r.blocked, false)
-  const b = calcRisk({ symbol: "BTCUSD", balance: 10000, riskPct: 1, entry: 50000, stopLoss: 49500, consecutiveLosses: 2 })
-  assert.equal(b.blocked, true)
-  assert.match(b.blockReasons.join(" "), /2 losses/)
+  // Sem streak no input: risco válido acima do piso nunca bloqueia por losses.
+  const b = calcRisk({ symbol: "BTCUSD", balance: 10000, riskPct: 1, entry: 50000, stopLoss: 49500, takeProfit: 51000 })
+  assert.equal(b.blocked, false)
+  assert.doesNotMatch(b.blockReasons.join(" "), /losses|pausa/i)
 })
-test("paper pnl and loss streak", () => {
+test("paper pnl", () => {
   assert.equal(paperPnl({ symbol: "XAUUSD", direction: "BUY", lot: 0.1, entry: 3600 }, 3610), 100)
   assert.equal(paperPnl({ symbol: "BTCUSD", direction: "SELL", lot: 0.5, entry: 50000 }, 51000), -500)
-  const t = (pnl: number, d: string): PaperTrade => ({ id: d, symbol: "BTCUSD", direction: "BUY", lot: 0.1, entry: 1, stopLoss: 0, takeProfit: null, openedAt: d, closedAt: d, exit: 1, pnl })
-  assert.equal(consecutiveLosses([t(10, "2026-12-29T01:00:00Z"), t(-5, "2026-12-29T02:00:00Z"), t(-5, "2026-12-29T03:00:00Z")]), 2)
 })
 
 /* ---- Piso diário fixo: banca de início do dia × 0,94, reset Lisbon ---- */
@@ -152,7 +151,7 @@ test("timezone Lisbon com DST: verão UTC+1 muda o dia às 23:00Z", () => {
 test("calcRisk manual: piso bloqueia, acima do piso não há outro limite", () => {
   const base = {
     symbol: "XAUUSD" as const, balance: 1000, riskPct: 2, entry: 3600,
-    stopLoss: 3590, takeProfit: 3620, consecutiveLosses: 0,
+    stopLoss: 3590, takeProfit: 3620,
   }
   const blocked = calcRisk({
     ...base, balance: 940,

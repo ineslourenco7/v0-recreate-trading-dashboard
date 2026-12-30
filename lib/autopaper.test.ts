@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
-  cooldownMinutes, evaluateAutoClose, evaluateAutoOpen, lossPause, rMultiple,
+  cooldownMinutes, evaluateAutoClose, evaluateAutoOpen, rMultiple,
   runAutoCloses, runAutoCycle, signalKey, timeStopMinutes, TF_MINUTES,
   type AutoReport, type AutoRiskSettings, type AutoSignalState, type AutoSignalStates,
 } from "./autopaper.ts"
@@ -116,21 +116,25 @@ test("risco inválido bloqueia: R:R baixo, lote mínimo, relatório velho, preç
   assert.equal(evaluateAutoOpen(openArgs({ report: report({ price: 3605 }) })).trade, null)
 })
 
-test("pausa após 2 losses hoje; retoma no dia seguinte", () => {
-  const losses = [closedLoss("a", "2026-12-29T08:00:00Z"), closedLoss("b", "2026-12-29T09:00:00Z")]
-  assert.equal(lossPause(losses, now), true)
-  assert.equal(evaluateAutoOpen(openArgs({ trades: losses })).trade, null)
-  const tomorrow = new Date("2026-12-30T10:00:00Z")
-  assert.equal(lossPause(losses, tomorrow), false)
-  assert.ok(evaluateAutoOpen(openArgs({
-    trades: losses, now: tomorrow, previousSignal: prevWait("15m", tomorrow),
-    report: report({ updatedAt: tomorrow.toISOString(), closedCandleAt: tomorrow.getTime() }),
-  })).trade)
-  // Um win pelo meio quebra a sequência
-  const withWin = [closedLoss("a", "2026-12-29T08:00:00Z"),
-    trade({ id: "w", closedAt: "2026-12-29T08:30:00Z", exit: 3618, pnl: 180 }),
-    closedLoss("b", "2026-12-29T09:00:00Z")]
-  assert.equal(lossPause(withWin, now), false)
+test("sem pausa por losses: 2+ losses seguidos hoje não bloqueiam (só piso/caps)", () => {
+  // 3 losses seguidos hoje (-300): equity 9700 > piso 9400 ⇒ abre na mesma.
+  const losses = [
+    closedLoss("a", "2026-12-29T07:00:00Z"),
+    closedLoss("b", "2026-12-29T08:00:00Z"),
+    closedLoss("c", "2026-12-29T09:00:00Z"),
+  ]
+  const d = evaluateAutoOpen(openArgs({ trades: losses }))
+  assert.ok(d.trade, d.reasons.join(" "))
+  assert.doesNotMatch(d.reasons.join(" "), /pausa|losses/i)
+  // Losses que levam ao piso bloqueiam pelo piso — não por contagem.
+  const sunk = [
+    closedLoss("a", "2026-12-29T07:00:00Z", -300),
+    closedLoss("b", "2026-12-29T08:00:00Z", -300),
+  ]
+  const blocked = evaluateAutoOpen(openArgs({ trades: sunk }))
+  assert.equal(blocked.trade, null)
+  assert.match(blocked.reasons.join(" "), /Piso diário atingido/)
+  assert.doesNotMatch(blocked.reasons.join(" "), /pausa|2 losses/i)
 })
 
 test("sem limite fixo: perder 3% num dia não bloqueia (piso é -6% do início)", () => {

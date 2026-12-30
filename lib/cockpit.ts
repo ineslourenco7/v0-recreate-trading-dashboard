@@ -154,7 +154,6 @@ export interface RiskInput {
    * entradas quando a equity cai a esse piso.
    */
   drawdown?: Pick<DrawdownStatus, "blocked" | "equityEur" | "dayStartEquityEur" | "floorEur"> | null
-  consecutiveLosses: number
 }
 
 export interface RiskResult {
@@ -177,7 +176,6 @@ export function calcRisk(i: RiskInput): RiskResult {
   if (!(stopDistance > 0)) blockReasons.push("Stop loss igual à entrada.")
   if (lot < 0.01) blockReasons.push("Lote calculado abaixo do mínimo 0.01 — risco demasiado alto para este stop.")
   if (i.drawdown?.blocked) blockReasons.push(drawdownBlockReason(i.drawdown))
-  if (i.consecutiveLosses >= 2) blockReasons.push("Pausa após 2 losses consecutivos.")
   if (rewardRisk != null && rewardRisk < 1.5) blockReasons.push(`Rácio risco/retorno ${rewardRisk.toFixed(2)} abaixo de 1.5.`)
   return { riskAmount, stopDistance, lot, rewardRisk, blocked: blockReasons.length > 0, blockReasons }
 }
@@ -240,18 +238,12 @@ export function paperPnl(t: Pick<PaperTrade, "symbol" | "direction" | "lot" | "e
   return Math.round(diff * CONTRACT_SIZE[t.symbol] * t.lot * 100) / 100
 }
 
-export function consecutiveLosses(trades: PaperTrade[]): number {
-  const closed = trades.filter((t) => t.pnl != null).sort((a, b) => (b.closedAt ?? "").localeCompare(a.closedAt ?? ""))
-  let n = 0
-  for (const t of closed) { if ((t.pnl ?? 0) < 0) n++; else break }
-  return n
-}
-
 /**
  * Piso diário FIXO: banca de início do dia × 0,94, reset diário
  * Europe/Lisbon. Não é pico nem trailing: se a equity sobe intradia, o
- * piso NÃO sobe. Sem outro limite de perda (sem limite fixo €/dia nem
- * drawdown desde máximo).
+ * piso NÃO sobe. Sem outro limite diário: sem limite fixo €/dia, sem
+ * drawdown desde máximo, sem pausa por losses seguidos e sem limite
+ * de lucro/TP diário.
  * Ex.: início do dia 1.000 € → piso 940 € todo o dia, mesmo que a
  * equity suba a 1.100 €; só bloqueia novas entradas (auto e manual
  * paper) se cair a ≤940 €. Hoje/migração: banca 1.023,50 € → piso

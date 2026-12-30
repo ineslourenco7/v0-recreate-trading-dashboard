@@ -2,12 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  CONTRACT_SIZE, SYMBOLS, calcRisk, consecutiveLosses, drawdownStatus,
+  CONTRACT_SIZE, SYMBOLS, calcRisk, drawdownStatus,
   initialDrawdownState, normalizeDrawdownState, withUpdatedDayStart,
   type Direction, type DrawdownState, type PaperTrade, type SymbolId,
 } from "@/lib/cockpit"
 import {
-  closeReasonLabel, closeTrade, exposure, lossPause, openAuto,
+  closeReasonLabel, closeTrade, exposure, openAuto,
   openPnl, rMultiple, runAutoCloses, runAutoCycle, timeStopMinutes,
   type AutoEvent, type AutoReport, type AutoSignalStates,
 } from "@/lib/autopaper"
@@ -385,9 +385,7 @@ export function CockpitPro() {
       blocked: ddStatus.blocked, equityEur: ddStatus.equityEur,
       dayStartEquityEur: ddStatus.dayStartEquityEur, floorEur: ddStatus.floorEur,
     },
-    // Pausa de 2 losses vale no dia; no dia seguinte retoma (igual ao auto).
-    consecutiveLosses: lossPause(trades, new Date()) ? consecutiveLosses(trades) : 0,
-  }), [symbol, riskPct, sl, tp, price, trades,
+  }), [symbol, riskPct, sl, tp, price,
     ddStatus.equityEur, ddStatus.blocked, ddStatus.floorEur, ddStatus.dayStartEquityEur])
 
   const open = trades.filter((t) => !t.closedAt)
@@ -402,7 +400,6 @@ export function CockpitPro() {
     && (report.verdict === "BUY" || report.verdict === "SELL") && !slotTaken)
   const priceFor = (s: SymbolId) => (s === symbol && price != null ? price : prices[s] ?? null)
   const autoSettings = { balance: ddStatus.equityEur, riskPct: num(riskPct, 2), drawdown: ddState }
-  const pausedNow = lossPause(trades, new Date())
   const floorBlockedNow = ddStatus.blocked
 
   function applyPlan() {
@@ -501,7 +498,7 @@ export function CockpitPro() {
               className={`mt-1.5 rounded-full border px-2.5 py-1 text-[11px] font-black tracking-wide transition ${autoEnabled ? "border-emerald-400/60 bg-emerald-400/10 text-emerald-300" : "border-border text-muted-foreground hover:bg-secondary/60"}`}>
               AUTO-PAPER {autoEnabled ? "LIGADO" : "DESLIGADO"}
               {openAuto(trades).length > 0 ? ` · ${openAuto(trades).length} posição(ões) auto aberta(s)` : ""}
-              {pausedNow ? " · PAUSA (2 losses)" : floorBlockedNow ? " · PISO DIÁRIO" : ""}
+              {floorBlockedNow ? " · PISO DIÁRIO" : ""}
             </button>
           </div>
           {report && <Gauge score={report.score} />}
@@ -826,7 +823,7 @@ export function CockpitPro() {
             custo &gt; 0,2R do stop bloqueia. Gestão: a +1R SL para breakeven e trailing a 1R do melhor
             preço; no TP1 fecha 50% e o resto vai protegido para o TP2. Fecha ainda por SL/TP,
             invalidação ou time-stop (48 velas do TF, máx. 7 dias), registando PnL/R no journal.
-            Pausa após 2 losses seguidos (retoma no dia seguinte).
+            Sem pausa por losses seguidos nem outro limite diário.
             Piso diário FIXO = banca de início do dia × 0,94 (reset Europe/Lisbon): equity ≤ piso
             bloqueia novas entradas auto/manual nesse dia — subir intradia não sobe o piso
             (início 1.000 € → piso 940 € todo o dia, mesmo subindo a 1.100 €) e não há limite
@@ -838,7 +835,6 @@ export function CockpitPro() {
             {autoEnabled && !checks.every(Boolean) && (
               <p className="font-semibold text-amber-300">⚠ Checklist pré-trade incompleta — o auto não abre até marcares os 4 itens abaixo (a checklist é por sessão, não fica guardada).</p>
             )}
-            {pausedNow && <p className="font-semibold text-red-400">⛔ Pausa após 2 losses consecutivos — novas aberturas só no dia seguinte.</p>}
             {floorBlockedNow && <p className="font-semibold text-red-400">⛔ Piso diário atingido: equity {fmt(ddStatus.equityEur)} € ≤ piso {fmt(ddStatus.floorEur)} € (94% do início do dia {fmt(ddStatus.dayStartEquityEur)} €) — novas entradas bloqueadas hoje; abertas continuam vigiadas; reset amanhã (Europe/Lisbon).</p>}
             {autoEnabled && autoBlock.length === 0 && (
               <p className="text-muted-foreground">À espera de transição fresca BUY/SELL em fecho de vela 1m/5m/15m…</p>
@@ -976,7 +972,7 @@ export function CockpitPro() {
           </section>
           <section className={card}>
             <h2 className="text-sm font-black uppercase tracking-wide">
-              Paper trading · PnL sessão {fmt(sessionPnl)} € norm. banca1000 · hoje {fmt(todayNormPnl)} € norm. · losses seguidos {consecutiveLosses(trades)}
+              Paper trading · PnL sessão {fmt(sessionPnl)} € norm. banca1000 · hoje {fmt(todayNormPnl)} € norm.
             </h2>
             <div className="mt-2 flex flex-wrap gap-2">
               <button disabled={!canPaper || report.verdict !== "BUY"} onClick={() => openPaper("BUY")}

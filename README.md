@@ -46,9 +46,10 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   risco/trade (2% da equity), **piso diário fixo = banca de início do
   dia × 0,94** (reset Europe/Lisbon; subir intradia não sobe o piso —
   início 1.000 € → piso 940 € todo o dia mesmo subindo a 1.100 €; hoje/
-  migração banca 1.023,50 € → piso 962,09 €), pausa após 2 losses,
-  R:R mínimo 1.5, checklist pré-trade obrigatória. Sem outro limite de
-  perda e sem limite de lucro/TP diário: equity ≤ piso bloqueia novas
+  migração banca 1.023,50 € → piso 962,09 €),
+  R:R mínimo 1.5, checklist pré-trade obrigatória. Sem pausa por
+  losses seguidos, sem outro limite de perda e sem limite de
+  lucro/TP diário: equity ≤ piso bloqueia novas
   entradas auto/manual nesse dia; posições abertas continuam vigiadas
   (SL/TP/breakeven/trailing). Equity = banca base + PnL fechado desde a
   base (legado anterior à base não duplica; pré-base fechado depois
@@ -95,9 +96,10 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
   registando PnL (com parcial e custos), R e motivo no journal/CSV.
   **Alertas** de abertura/fecho/parcial/breakeven na página (banner dispensável)
   e notificação do browser opcional (permissão pedida por botão; só com a
-  página aberta, sem push). Pausa após 2 losses seguidos (retoma no dia
-  seguinte) e piso diário fixo (início do dia × 0,94, reset
-  Europe/Lisbon) bloqueiam novas entradas nos 4 símbolos; gestão de
+  página aberta, sem push). Sem pausa por losses seguidos nem outro
+  limite diário/lucro: só o piso diário fixo (início do dia × 0,94,
+  reset Europe/Lisbon) bloqueia novas entradas nos 4 símbolos (caps de
+  exposição mantêm-se); gestão de
   abertas continua. Mock nunca abre nem fecha/gere. Desligar trava
   aberturas; gestão continua. Estado (toggle, banca base/risco/piso diário, trades, eventos,
   alertas, último veredito por símbolo+TF) em localStorage — só corre com a
