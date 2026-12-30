@@ -19,7 +19,7 @@ export async function GET() {
       count: item?.trades ?? item?.uses ?? 0,
     }))
     if (mapped.length === 0) {
-      return Response.json({
+      return Response.json({ mock: true, source: "demo-fallback",
         items: [
           { rank: 1, name: "Liquidity Sweep + BOS", rate: "68.7%", count: 32 },
           { rank: 2, name: "FVG + Order Block", rate: "64.2%", count: 28 },
@@ -29,9 +29,9 @@ export async function GET() {
         updated_at: new Date().toISOString(),
       })
     }
-    return Response.json({ items: mapped, updated_at: new Date().toISOString() })
+    return Response.json({ mock: false, source: "backend", items: mapped, updated_at: new Date().toISOString() })
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       items: [
         { rank: 1, name: "Liquidity Sweep + BOS", rate: "68.7%", count: 32 },
         { rank: 2, name: "FVG + Order Block", rate: "64.2%", count: 28 },

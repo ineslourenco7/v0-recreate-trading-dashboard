@@ -18,13 +18,13 @@ export async function GET() {
       tags: Array.isArray(e.tags) ? e.tags : [],
       insight: e.insight ?? "",
     }))
-    return Response.json({ entries: mapped, updated_at: data?.updated_at ?? new Date().toISOString() })
+    return Response.json({ mock: false, source: "backend", entries: mapped, updated_at: data?.updated_at ?? new Date().toISOString() })
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       entries: [
         { date: new Date(Date.now() - 86400000).toISOString(), text: "Hoje controla o risco. Menos setups, mais rigor.", tags: ["risk", "discipline"], insight: "" },
         { date: new Date(Date.now() - 172800000).toISOString(), text: "Lucro consistente na sessão de Londres.", tags: ["win"], insight: "Manter stop curto no último setup." },
-        { date: new Date(Date.now() - 259200000).toISOString(), text: "Recuperação após perda: respeitar pausa obrigatória.", tags: ["psychology"], insight: "" },
+        { date: new Date(Date.now() - 259200000).toISOString(), text: "Recuperação após perda: respeitar piso diário e caps de exposição.", tags: ["psychology"], insight: "" },
       ],
       updated_at: new Date().toISOString(),
     })

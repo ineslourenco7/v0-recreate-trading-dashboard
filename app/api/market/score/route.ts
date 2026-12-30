@@ -10,7 +10,7 @@ export async function GET() {
     if (!res.ok) throw new Error(data?.detail || `HTTP ${res.status}`)
     return Response.json(data)
   } catch {
-    return Response.json({
+    return Response.json({ mock: true, source: "demo-fallback",
       asset: "XAU/USD",
       score: 82,
       metrics: {

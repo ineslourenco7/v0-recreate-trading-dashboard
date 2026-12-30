@@ -16,7 +16,6 @@ export function Donut({
   const radius = (size - thickness) / 2
   const circumference = 2 * Math.PI * radius
   const total = segments.reduce((sum, s) => sum + s.value, 0) || 1
-  let offset = 0
 
   return (
     <div className="relative inline-flex items-center justify-center" style={{ width: size, height: size }}>
@@ -31,24 +30,13 @@ export function Donut({
         />
         {segments.map((s, i) => {
           const length = (s.value / total) * circumference
-          const dash = `${length} ${circumference - length}`
-          const circle = (
-            <circle
-              key={i}
-              cx={size / 2}
-              cy={size / 2}
-              r={radius}
-              fill="none"
-              stroke={s.color}
-              strokeWidth={thickness}
-              strokeDasharray={dash}
-              strokeDashoffset={-offset}
-              strokeLinecap="round"
-              className="transition-[stroke-dasharray] duration-700 ease-out"
-            />
+          const offset = segments.slice(0, i).reduce((sum, x) => sum + (x.value / total) * circumference, 0)
+          return (
+            <circle key={i} cx={size / 2} cy={size / 2} r={radius} fill="none" stroke={s.color}
+              strokeWidth={thickness} strokeDasharray={`${length} ${circumference - length}`}
+              strokeDashoffset={-offset} strokeLinecap="round"
+              className="transition-[stroke-dasharray] duration-700 ease-out" />
           )
-          offset += length
-          return circle
         })}
       </svg>
       {children && (
