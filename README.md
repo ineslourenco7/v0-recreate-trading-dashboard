@@ -94,8 +94,11 @@ Cockpit pessoal (Next.js) para responder a uma pergunta: **posso operar agora?**
 - **Relatórios Diário/Semanal/Registo completo** (secção Resultados,
   `lib/reports.ts`): resultado de hoje e de cada dia, balanço de cada semana
   ISO (seg–dom) e registo de todas as trades — dias/semanas em
-  Europe/Lisbon pelo fecho. **PnL normalizado para banca de 1000 €** (saldo
-  paper default/migrado para 1000; trades novos registam a banca à entrada;
+  Europe/Lisbon pelo fecho. **Defaults atuais (2026-12-30): banca paper
+  1.023,50 €, risco 2%/trade (~20,47 €) e limite diário ~40 €
+  (3,9082% da banca)**, migrados uma vez do perfil anterior
+  (banca 1.000 € / risco 1%); depois disso, alterações manuais persistem.
+  **PnL normalizado para banca de referência de 1000 €** (trades novos registam a banca à entrada;
   trades antigos da escala 10000 dividem por 10 e ficam assinalados
   «legado», com bruto e normalizado lado a lado no registo/exports; R não
   muda com a escala). Cada período: PnL € e % da banca, banca normalizada

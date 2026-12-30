@@ -157,9 +157,9 @@ export function CockpitPro() {
   const [primaryTf, setPrimaryTf] = useState<Timeframe>("15m")
   const [range, setRange] = useState(120)
   const [toggles, setToggles] = useState<ChartToggles>({ ema: true, bb: true, vwap: true, levels: true, volume: true })
-  const [balance, setBalance] = useState("1000")
-  const [riskPct, setRiskPct] = useState("1")
-  const [dailyLimit, setDailyLimit] = useState("3")
+  const [balance, setBalance] = useState("1023.50")
+  const [riskPct, setRiskPct] = useState("2")
+  const [dailyLimit, setDailyLimit] = useState("3.9082")
   const [sl, setSl] = useState("")
   const [tp, setTp] = useState("")
   const [checks, setChecks] = useState<boolean[]>(CHECKS.map(() => false))
@@ -184,12 +184,12 @@ export function CockpitPro() {
   const tradesRef = useRef<PaperTrade[]>([])
   const signalStatesRef = useRef<AutoSignalStates>({})
   const hydratedRef = useRef(false)
-  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 1000, riskPct: 1, dailyLimitPct: 3 })
+  const autoRef = useRef({ enabled: false, checklistOk: false, balance: 1023.50, riskPct: 2, dailyLimitPct: 3.9082 })
   useEffect(() => { tradesRef.current = trades }, [trades])
   useEffect(() => {
     autoRef.current = {
       enabled: autoEnabled, checklistOk: checks.every(Boolean),
-      balance: num(balance), riskPct: num(riskPct, 1), dailyLimitPct: num(dailyLimit, 3),
+      balance: num(balance), riskPct: num(riskPct, 2), dailyLimitPct: num(dailyLimit, 3.9082),
     }
   }, [autoEnabled, checks, balance, riskPct, dailyLimit])
 
@@ -210,10 +210,15 @@ export function CockpitPro() {
           // Migração banca 1000: o default antigo era 10000; trades antigos
           // ficam assinalados legado ÷10 nos relatórios. Se ela voltar a pôr
           // 10000 à mão, bank1000=true impede nova migração.
-          if (saved.balance) setBalance(
-            Number(saved.balance) === 10000 && !saved.bank1000 ? "1000" : String(saved.balance))
-          if (saved.riskPct) setRiskPct(String(saved.riskPct))
-          if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
+          if (!saved.risk2) {
+            // Perfil aprovado 2026-12-30: banca composta 1023,50 €,
+            // risco 2%/trade e limite diário ~40 € (3,9082% da banca).
+            setBalance("1023.50"); setRiskPct("2"); setDailyLimit("3.9082")
+          } else {
+            if (saved.balance) setBalance(String(saved.balance))
+            if (saved.riskPct) setRiskPct(String(saved.riskPct))
+            if (saved.dailyLimit) setDailyLimit(String(saved.dailyLimit))
+          }
           if (Array.isArray(saved.events)) setAutoEvents(saved.events.slice(0, 30))
           if (typeof saved.alertsEnabled === "boolean") setAlertsEnabled(saved.alertsEnabled)
           if (saved.signalStates && typeof saved.signalStates === "object") {
@@ -235,7 +240,7 @@ export function CockpitPro() {
     if (!hydrated) return
     localStorage.setItem(AUTO_STORE, JSON.stringify({
       enabled: autoEnabled, balance, riskPct, dailyLimit, events: autoEvents.slice(0, 30),
-      signalStates, alertsEnabled, bank1000: true,
+      signalStates, alertsEnabled, bank1000: true, risk2: true,
     }))
   }, [autoEnabled, balance, riskPct, dailyLimit, autoEvents, signalStates, alertsEnabled, hydrated])
 
@@ -355,9 +360,9 @@ export function CockpitPro() {
 
   const price = report?.price ?? null
   const risk = useMemo(() => price == null ? null : calcRisk({
-    symbol, balance: num(balance), riskPct: num(riskPct, 1), entry: price,
+    symbol, balance: num(balance), riskPct: num(riskPct, 2), entry: price,
     stopLoss: num(sl, price), takeProfit: tp ? num(tp) : undefined,
-    dailyLimitPct: num(dailyLimit, 3), dayPnl: dayPnl(trades),
+    dailyLimitPct: num(dailyLimit, 3.9082), dayPnl: dayPnl(trades),
     // Pausa de 2 losses vale no dia; no dia seguinte retoma (igual ao auto).
     consecutiveLosses: lossPause(trades, new Date()) ? consecutiveLosses(trades) : 0,
   }), [symbol, balance, riskPct, dailyLimit, sl, tp, price, trades])
@@ -372,7 +377,7 @@ export function CockpitPro() {
   const canPaper = Boolean(report && price != null && risk && !risk.blocked && checks.every(Boolean)
     && (report.verdict === "BUY" || report.verdict === "SELL") && !slotTaken)
   const priceFor = (s: SymbolId) => (s === symbol && price != null ? price : prices[s] ?? null)
-  const autoSettings = { balance: num(balance), riskPct: num(riskPct, 1), dailyLimitPct: num(dailyLimit, 3) }
+  const autoSettings = { balance: num(balance), riskPct: num(riskPct, 2), dailyLimitPct: num(dailyLimit, 3.9082) }
   const pausedNow = lossPause(trades, new Date())
   const limitHitNow = dailyLimitHit(trades, autoSettings, new Date())
 
